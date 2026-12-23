@@ -52,8 +52,11 @@
 > when a majority have it and its entry is of the leader's term; and a follower that takes entries keeps every one
 > before the first that conflicts.
 > **Tested, not proved:** that the definitions say what the crate does. 5,000 random scripts over clusters of 3 to 5
-> nodes, with a network that loses, repeats and reorders messages that a node can write, agree with the crate's in all 2,241,739 steps.
-> **Not proved:** anything about a cluster, such as that no term has two leaders. The theorems are about one node.
+> nodes, with a network that loses, repeats and reorders messages that a node can write, agree with the crate's in all
+> 2,241,739 steps.
+> **Proved for a cluster, over the definitions:** election safety, that no term ever has two leaders, for any number
+> of nodes and a network that loses, repeats and reorders messages, with the premises [below](#a-cluster).
+> **Not proved:** log matching and leader completeness; restarts are not modelled.
 > **Missing:** snapshots and log compaction, configuration changes (simple and joint) and learners, read index, leader
 > transfer, priority, batching and size limits, asynchronous storage and the logger. The
 > [whole list](#what-is-missing) is below.
@@ -113,7 +116,8 @@ node 3: follower in term 1, leader 1, last index 3, committed 3, applied 3
 | No function panics or runs forever | **Proved** (`#[total]`) |
 | No program built here has undefined behaviour, whatever comes in | **Proved** |
 | The definitions do what the crate does | **Tested**: 5,000 scripts, 2,241,739 steps |
-| No term of a cluster has two leaders, logs match, a leader has every committed entry | **No claim** |
+| No term of a cluster ever has two leaders, whatever the network does but forge a granted vote | **Proved**, over the definitions |
+| Logs match, a leader has every committed entry, a node that restarts keeps its promises | **No claim** |
 | Speed | **Measured**: 1.9 to 3.9 times faster than Rust, doing less, see [Benchmarks](#benchmarks) |
 
 ## Features
@@ -249,7 +253,7 @@ flowchart LR
 | `log` | `MemStorage`: `new`, `new_with_conf_state`, `initial_state`, `append`, `set_hardstate`, `hard_state`, `term`, `entries`, `first_index`, `last_index`. `Unstable` and `RaftLog`: `term`, `match_term`, `find_conflict`, `find_conflict_by_term`, `maybe_append`, `append`, `commit_to`, `maybe_commit`, `applied_to`, `stable_entries`, `is_up_to_date`, `next_entries_since`, `commit_info` and the others |
 | `tracker` | `Progress`: `maybe_update`, `maybe_decr_to`, `become_probe`, `become_replicate`, `is_paused`, `update_committed`; `Inflights`: `add`, `free_to`, `full`; the tracker's votes and quorum: `maximal_committed_index`, `record_vote`, `tally_votes`, `quorum_recently_active` |
 | `raft` | `Raft`: `step`, `tick`, the `become_*` functions, `campaign`, `poll`, the handlers of each message, `maybe_commit`, `send_append`, `bcast_append`, `bcast_heartbeat`; `RawNode`: `new`, `tick`, `campaign`, `propose`, `step`, `has_ready`, `ready`, `advance`, `advance_append`, `advance_apply`, `advance_apply_to`; `Ready` and `LightReady`; `Config::validate` |
-| `raft/lemmas` | The six theorems above, for one node, over the definitions |
+| `raft/lemmas` | The six theorems above, for one node, and election safety for a cluster, over the definitions |
 
 Every program that Bazel builds here, which are the example, the cluster test and the benchmark, is proved to have no
 undefined behaviour: no read or write out of bounds, whatever comes in, and no use of freed or uninitialised memory.
@@ -263,6 +267,42 @@ undefined behaviour: no read or write out of bounds, whatever comes in, and no u
 - **AnTT**, which checks the proofs, **Rattle's front end**, the **machine model** of x86-64 and Linux, and **the
   build**: Rattle's executable, Bazel and its caches. [SOUNDNESS.md](SOUNDNESS.md) has the details.
 
+## A cluster
+
+[`Elections.antt`](raft/lemmas/Elections.antt) models a cluster on the definitions alone, with no code, and proves that
+no term ever has two leaders:
+
+```
+pub one-leader : (ps : List ℕ) (w : World) (acts : List Act) (c1 c2 t : ℕ) → fresh ps w → 1 ≤ length ps →
+  has2 (run w acts).elected c1 t ≡ true → has2 (run w acts).elected c2 t ≡ true → c1 ≡ c2
+```
+
+`elected` records each node that is a leader after one of its moves, with its term, so the theorem covers every
+leader there ever was, not only those of the moment. `one-leader-now` says it of two nodes that lead at once. The
+model is this:
+
+- **The cluster.** The node at index `k` has id `k + 1`. `fresh ps w` says that at the start each node is a follower
+  that has not voted, with a term of at most 2 ^ 64 − 1, nothing to send, and the voters `ps`, the same for all; there
+  is at least one voter. Nothing else about a node is assumed, and the voters need not be the nodes.
+- **The moves.** A run is any list of moves, in any order: a tick of any node; the delivery of any message that was
+  ever sent, as often as wanted, so that messages may be lost, repeated and reordered; or the delivery of any message
+  from outside, with any fields, except a granted vote (a `MsgRequestVoteResponse` that does not reject). A message
+  goes to the node its `to` names, if there is one, and one whose term is above 2 ^ 64 − 1 is dropped, as no `u64`
+  holds it. After each move, what the node sent goes to the network, as `ready` hands it over.
+- **What is not modelled.** Restarts: a node never loses its term, its vote or anything else, so the model says
+  nothing of a node that comes back from storage, and the code saves its term and vote in `HardState` for that.
+  Storage and the application of entries (`ready`, `advance`) are not moves of the model. Nor is a change of the
+  voters.
+
+The proof keeps, as ghosts, each vote that a node holds after a move. In one term each node holds one vote at most, by
+`step-tv` and `tick-tv`. Each granted vote in the network was so held, by [`Votes.antt`](raft/lemmas/Votes.antt): each
+granted vote that a step sends goes to the node it now votes for, in its term. A candidate counts only such
+votes and its own, and a leader had a majority of them. Two majorities of the same voters share a voter, who voted
+for one candidate in that term.
+
+The build checks this proof with the rest. With the conclusion changed to `c1 ≡ suc c2`, the build fails, as
+[`evidence/controls.tsv`](evidence/controls.tsv) records.
+
 ## What it took
 
 Lines, without comments and blank ones:
@@ -272,8 +312,8 @@ Lines, without comments and blank ones:
 | `log` | 534 | 276 | 61 |
 | `tracker` | 351 | 192 | 66 |
 | `raft` | 1,536 | 854 | 122 |
-| `raft/lemmas`, the theorems | | | 1,185 |
-| **Total** | **2,421** | **1,322** | **1,434** |
+| `raft/lemmas`, the theorems | | | 2,555 |
+| **Total** | **2,421** | **1,322** | **2,804** |
 
 The contracts went through because the code is many small functions, each the size of one helper of its definition:
 `after_update`, `accept_at`, `after_reject`, `poll_as_candidate`, `follow_higher`, `lower_term` and a hundred more,
@@ -373,7 +413,7 @@ help with the language and its proofs, so install them too.
 ```
 log/                MemStorage, Unstable and RaftLog: src, specs, proofs
 tracker/            Progress, Inflights, and the tracker's votes and quorum
-raft/               Raft, RawNode, Ready; raft/lemmas has the theorems about one node
+raft/               Raft, RawNode, Ready; raft/lemmas has the theorems, for one node and a cluster
 example/            the three nodes above
 tests/oracle/       runs random scripts through clusters of raft 0.7.0, and writes each step with its answers
 tests/cluster_test/ replays each script here and compares
@@ -436,14 +476,17 @@ numbers compare the two as a program uses them, not the same work.
 Yes, of voters whose set doesn't change: give each node its ticks and messages, and store and send what its ready
 holds, as the example does. Mind what is missing above, above all snapshots.
 
-### Why are the theorems about one node?
+### Why is only election safety proved of a cluster?
 
-Because that is what a node's code decides: whatever its peers send, it keeps its own promises. Election safety, log
-matching and leader completeness are about a whole cluster and its network, and are not proved here.
+Because it rests on the votes alone, and the votes are what a node's step is proved to handle. Log matching and leader
+completeness rest on every log of the cluster and every append in its network, and are not proved here. See
+[A cluster](#a-cluster) for what election safety assumes.
 
 [UmutVci/rattle-raft](https://github.com/UmutVci/rattle-raft), written from the Raft paper and not from this crate,
-proves all three in Rattle for a simulated cluster of three nodes, by its own page. If you want to see a cluster's
-safety proved, start there.
+proves election safety, log matching, leader completeness and state machine safety in Rattle for a simulated cluster
+of three nodes, with crashes and restarts, by its own page. What this repository adds for election safety is a cluster
+of any number of nodes, over the definitions that follow TiKV's crate, and a network that also lets in messages from
+outside. For the other properties, start there.
 
 ### Is it ready for production?
 
