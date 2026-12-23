@@ -11,3 +11,7 @@ pub mod Commits
 pub mod Logs
 -- A leader never overwrites or removes its own entries.
 pub mod Leaders
+-- What one node does with votes, for a cluster.
+pub mod Votes
+-- In a cluster of such nodes and a network that loses, repeats and reorders messages, no term has two leaders.
+pub mod Elections

@@ -27,6 +27,10 @@ definitions, for a node in any state and a message with any fields:
 - `follower-keeps`, in the same file: `maybe_append`, by which a follower takes a leader's entries, leaves the term of
   every index before the first conflicting entry as it was, and every index of the log if there is no conflict.
 
+**A cluster has one leader at most in each term.** `one-leader` in [`Elections.antt`](raft/lemmas/Elections.antt)
+proves it over the definitions for any number of nodes and any run of ticks and deliveries, on a network that loses,
+repeats and reorders messages and lets in any message from outside but a granted vote. See below for what it assumes.
+
 **The functions never panic, and always end.** Each is `#[total]`.
 
 **Every program that Bazel builds here has no undefined behaviour, whatever comes in.** Those are the ones in
@@ -46,6 +50,10 @@ A program of yours that uses the library needs its own build, and gets its own p
 - **A leader's log is not full.** `step-kp` takes a last index below 2 ^ 64 − 1, since indexes add with saturation.
 - **One step at a time.** Each theorem is about one `step` or one `tick`. That they hold over a whole run follows by
   induction over its steps, and the example's `deliver` uses them that way, one message at a time.
+- **For the cluster: a granted vote cannot be forged.** Any other message may come from outside with any fields.
+- **For the cluster: no restarts.** A node never loses its state, so nothing is said of one that restarts from what
+  it saved. Storage, applying entries and changes of the voters are not part of the model; the voters are the same
+  list for every node, with at least one voter.
 - **About `maybe_commit` and `maybe_append`.** `leader-commits` and `follower-keeps` are about the functions where a
   leader commits and a follower takes entries, not about `step` as a whole.
 
@@ -54,7 +62,8 @@ A program of yours that uses the library needs its own build, and gets its own p
 | Question | What there is instead |
 |:--|:--|
 | Do the definitions say what the crate says? | They were written from its code, and 5,000 random scripts over clusters of 3 to 5 nodes agree with it in every step |
-| Does a cluster keep Raft's safety properties: one leader per term, matching logs, leaders with every committed entry? | Nothing. The theorems are about one node |
+| Does a cluster keep log matching and leader completeness? | Nothing. Only election safety is proved of a cluster |
+| Does a node that restarts from storage keep the promises? | Nothing. Restarts are not modelled |
 | Does a cluster make progress? | Nothing |
 | Is it fast? | [Benchmarks](README.md#benchmarks), and nothing is proved |
 | Can a program run out of memory or stack? | Nothing. Either one ends the program, and the theorem allows that |

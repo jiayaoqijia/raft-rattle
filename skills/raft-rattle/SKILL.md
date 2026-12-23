@@ -8,9 +8,9 @@ license: GPL-3.0-only
 
 The core of one node of `raft` 0.7.0: elections with pre-vote and check quorum, append and heartbeat messages and their
 answers, commit by a majority, `RawNode` with `Ready` and `LightReady`, and `MemStorage`. Every public function has a
-contract that is an equation with a definition, so your own proofs can build on it, and `raft/lemmas` has theorems
-about what one node does with any message. There are no snapshots, configuration changes, learners, read index or
-leader transfer.
+contract that is an equation with a definition, so your own proofs can build on it, and `raft/lemmas` has theorems about
+what one node does with any message, and election safety for a cluster of them (`Rattle.raft.specs.Lemmas.Elections`).
+There are no snapshots, configuration changes, learners, read index or leader transfer.
 
 ## Set up
 

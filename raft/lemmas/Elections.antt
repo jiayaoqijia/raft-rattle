@@ -1,0 +1,475 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- A cluster of nodes, each with the definition of a step in specs/Lib.antt, and a network that loses, repeats and
+-- reorders messages: any message ever sent can be delivered at any time, as often as not. From outside comes any
+-- message but a granted vote, and any tick. The theorem at the end, `one-leader`, is election safety: no term ever has
+-- two leaders. It rests on the definitions alone; no code runs here.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, max, min, not, true,
+    ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌≡◌, ◌≤◌, ⊤, ◌∷◌, ◌++◌, ◌⊎◌, inl, inr, drop
+from native.List use get_or, elements, lengths
+from std.Path use refl, ap, sym, subst, ◌∙◌
+from Rattle.log.specs use Log, Entry, most, sadd, term, last_index, match_term, maybe_commit, commit_to, append,
+    maybe_append, find_conflict, numbered, keep_from, appended, at, applied_to, entries, blank, commit_info,
+    is_up_to_date
+from Rattle.log.types use Error
+from Rattle.tracker.specs use Progress, Tracker, position, progress_is_paused, progress_maybe_decr_to,
+    progress_maybe_update, progress_update_committed, reset_votes, record_vote, tally_votes, quorum_recently_active,
+    maximal_committed_index
+from Rattle.tracker.types use VoteResult, Won, Lost, Pending
+from Rattle.raft.types use MessageType, StateRole, MsgHup, MsgBeat, MsgPropose, MsgAppend, MsgAppendResponse,
+    MsgRequestVote, MsgRequestVoteResponse, MsgHeartbeat, MsgHeartbeatResponse, MsgCheckQuorum, MsgRequestPreVote,
+    MsgRequestPreVoteResponse, Follower, Candidate, Leader, PreCandidate
+from Rattle.raft.specs use Raft, Message, send, with_pr, maybe_send_append, send_append, send_aggressively,
+    send_append_aggressively, send_heartbeat, bcast_append_from, bcast_append, bcast_heartbeat_from, bcast_heartbeat,
+    committed_self, maybe_commit_raft, commit_apply, reset_one, reset_from, with_term, reset, become_follower,
+    become_candidate, become_pre_candidate, append_entry, replicate_self, become_leader, request_votes_from,
+    request_votes, won, poll_result, poll_as_candidate, campaign_election, poll_outcome, poll, campaign_pre, hup,
+    vote_granted, maybe_commit_by_vote, vote_rejected, can_vote, handle_vote, append_reply, handle_append_entries,
+    handle_heartbeat, after_update, after_reject, accept_at, handle_append_response_at, response_at,
+    handle_append_response, heartbeat_response_at, heartbeat_at, handle_heartbeat_response, check_quorum_active,
+    propose, leader_on, step_leader, candidate_on, step_candidate, follower_on, step_follower, by_role, body_on,
+    step_body, follow_higher, lower_term, step, tick_election, quorum_tick, beat_tick, tick_heartbeat, tick,
+    id_at, with_entries, voters, pr_at, empty_or_err, vote_request, by_state, probe_if, next_probe,
+    heartbeat_progress, new_message, reset_randomized_election_timeout, is_follower, is_won, is_pre_candidate,
+    is_leader, vote_resp_msg_type, stamp, from_leader, unsent
+from Rattle.raft.specs.Lemmas.Commits use bool-split, committed_self-log, find_conflict-index
+
+-- ---- Parts that leave the log as it is
+
+from Rattle.raft.specs.Lemmas.Logs use with_entries-log, maybe_send_append-log, send_append-log,
+    send_aggressively-log, bcast_append-log, bcast_heartbeat-log, reset-log, become_follower-log, replicate_self-log,
+    after_reject-log, handle_heartbeat_response-log, lower_term-log, follow_higher-log, cond-log, become_follower-log
+from Rattle.raft.specs.Lemmas.Commits use append-keeps, commit_to-term, commit_to-last
+from Rattle.raft.specs use is_some_k, is_vote_request, in_lease, is_pre_vote, is_pre_vote_response
+from Rattle.raft.specs.Lemmas.Terms use tv, step_body-tv, follow_higher-tv, reset-term
+from Rattle.raft.specs use last_of, sent, or_zero, is_local, is_propose, is_vote
+from RattleGenerated.Prelude use ◌≢◌, ◌/◌
+from native.List use set
+from Rattle.raft.specs.Lemmas.Terms use bool-cases, step-tv, tick-tv, tv-bound
+from Rattle.raft.specs.Lemmas.Votes use granted, ng, ids, vi, ok_votes, qc, quorum, is_candidate, gm, kx, kv, step-kx,
+    step-vi, tick-vi, tick-kv, ng-gm
+from Rattle.tracker.specs use majority
+
+-- ---- Lists
+
+abbrev pub nth {ℓ} : {A : Type ℓ} → List A → ℕ → Option A
+nth [] k = None
+nth (x ∷ xs) zero = Some x
+nth (x ∷ xs) (suc k) = nth xs k
+
+pub nth-set-same {ℓ} : {A : Type ℓ} (xs : List A) (k : ℕ) (a b : A) → nth xs k ≡ Some a → nth (set xs k b) k ≡ Some b
+nth-set-same [] k a b h = grind (h)
+nth-set-same (x ∷ xs) zero a b h = refl
+nth-set-same (x ∷ xs) (suc k) a b h = nth-set-same xs k a b h
+
+pub nth-set-other {ℓ} : {A : Type ℓ} (xs : List A) (k j : ℕ) (b : A) → k ≢ j → nth (set xs k b) j ≡ nth xs j
+nth-set-other [] k j b h = refl
+nth-set-other (x ∷ xs) zero zero b h = absurd (h refl)
+nth-set-other (x ∷ xs) zero (suc j) b h = refl
+nth-set-other (x ∷ xs) (suc k) zero b h = refl
+nth-set-other (x ∷ xs) (suc k) (suc j) b h = nth-set-other xs k j b (λ e. h (ap suc e))
+
+pub nth-append-left {ℓ} : {A : Type ℓ} (xs ys : List A) (i : ℕ) (x : A) → nth xs i ≡ Some x → nth (xs ++ ys) i ≡ Some x
+nth-append-left [] ys i x h = grind (h)
+nth-append-left (y ∷ xs) ys zero x h = h
+nth-append-left (y ∷ xs) ys (suc i) x h = nth-append-left xs ys i x h
+
+-- A message at `i` of `xs ++ ys` is at `i` of `xs`, or is one of `ys`, where a granted vote is from `a` in `t` to `c`.
+pub nth-gm : (a t c : ℕ) (xs ys : List Message) (i : ℕ) (x : Message) → gm a t c ys ≡ true →
+  nth (xs ++ ys) i ≡ Some x → (nth xs i ≡ Some x) ⊎ ((not (granted x) || (eqb x.from a && eqb x.term t && eqb x.to c)) ≡ true)
+nth-gm a t c [] [] i x g h = absurd (grind (h))
+nth-gm a t c [] (y ∷ ys) zero x g h =
+  let e : y ≡ x = grind (h) in
+  inr (subst (λ z. (not (granted z) || (eqb z.from a && eqb z.term t && eqb z.to c)) ≡ true) e (grind (g)))
+nth-gm a t c [] (y ∷ ys) (suc i) x g h = nth-gm a t c [] ys i x (grind (g)) h
+nth-gm a t c (z ∷ xs) ys zero x g h = inl h
+nth-gm a t c (z ∷ xs) ys (suc i) x g h = nth-gm a t c xs ys i x g h
+
+-- The votes cast: (voter, term, candidate).
+abbrev pub has : List (ℕ × ℕ × ℕ) → ℕ → ℕ → ℕ → Bool
+has [] v t c = false
+has (x ∷ xs) v t c = (eqb x.0 v && eqb x.1 t && eqb x.2 c) || has xs v t c
+
+pub has-append : (a b : List (ℕ × ℕ × ℕ)) (v t c : ℕ) → has (a ++ b) v t c ≡ (has a v t c || has b v t c)
+has-append [] b v t c = grind
+has-append (x ∷ xs) b v t c = grind (has-append xs b v t c)
+
+-- The leaders: (leader, term).
+abbrev pub has2 : List (ℕ × ℕ) → ℕ → ℕ → Bool
+has2 [] c t = false
+has2 (x ∷ xs) c t = (eqb x.0 c && eqb x.1 t) || has2 xs c t
+
+pub has2-append : (a b : List (ℕ × ℕ)) (c t : ℕ) → has2 (a ++ b) c t ≡ (has2 a c t || has2 b c t)
+has2-append [] b c t = grind
+has2-append (x ∷ xs) b c t = grind (has2-append xs b c t)
+
+-- How many voters of `ps` voted for `c` in `t`.
+abbrev pub qh : List (ℕ × ℕ × ℕ) → ℕ → ℕ → List ℕ → ℕ
+qh cast t c [] = 0
+qh cast t c (v ∷ vs) = cond (has cast v t c) 1 0 + qh cast t c vs
+
+-- ---- Counting
+
+pub ok_votes-mono : (g h : ℕ → ℕ → ℕ → Bool) (t c : ℕ) (vs : List (ℕ × Bool)) →
+  ((v : ℕ) → g v t c ≡ true → h v t c ≡ true) → ok_votes g t c vs ≡ true → ok_votes h t c vs ≡ true
+ok_votes-mono g h t c [] f a = refl
+ok_votes-mono g h t c (x ∷ xs) f a =
+  bool-cases (g x.0 t c) (λ y. grind (a, y, f x.0 y, ok_votes-mono g h t c xs f (grind (a))))
+    (λ n. grind (a, n, ok_votes-mono g h t c xs f (grind (a))))
+
+pub qc-mono : (g h : ℕ → ℕ → ℕ → Bool) (t c : ℕ) (vs : List ℕ) →
+  ((v : ℕ) → g v t c ≡ true → h v t c ≡ true) → qc g t c vs ≤ qc h t c vs
+qc-mono g h t c [] f = grind
+qc-mono g h t c (v ∷ vs) f =
+  bool-cases (g v t c) (λ y. grind (y, f v y, qc-mono g h t c vs f)) (λ n. grind (n, qc-mono g h t c vs f))
+
+pub vi-mono : (g h : ℕ → ℕ → ℕ → Bool) (r : Raft) → ((v : ℕ) → g v r.term r.id ≡ true → h v r.term r.id ≡ true) →
+  vi g r ≡ true → vi h r ≡ true
+vi-mono g h r f a =
+  grind (a, ok_votes-mono g h r.term r.id r.prs.votes f, qc-mono g h r.term r.id (ids r.prs.progress) f)
+
+-- A leader's count, once it has voted for itself, is of the votes cast alone.
+pub qc-qh : (cast : List (ℕ × ℕ × ℕ)) (t c : ℕ) (vs : List ℕ) → has cast c t c ≡ true →
+  qc (has cast) t c vs ≤ qh cast t c vs
+qc-qh cast t c [] h = grind
+qc-qh cast t c (v ∷ vs) h =
+  bool-cases (eqb v c) (λ y. grind (y, h, qc-qh cast t c vs h)) (λ n. grind (n, qc-qh cast t c vs h))
+
+pub qh-mono : (a b : List (ℕ × ℕ × ℕ)) (t c : ℕ) (vs : List ℕ) → qh a t c vs ≤ qh (a ++ b) t c vs
+qh-mono a b t c [] = grind
+qh-mono a b t c (v ∷ vs) = grind (has-append a b v t c, qh-mono a b t c vs)
+
+-- Two counts over the same voters, where no voter is in both, add up to at most their number.
+pub qh-apart : (cast : List (ℕ × ℕ × ℕ)) (t c1 c2 : ℕ) (vs : List ℕ) →
+  ((v : ℕ) → has cast v t c1 ≡ true → has cast v t c2 ≡ true → ⊥) → qh cast t c1 vs + qh cast t c2 vs ≤ length vs
+qh-apart cast t c1 c2 [] f = grind
+qh-apart cast t c1 c2 (v ∷ vs) f =
+  let rest : qh cast t c1 vs + qh cast t c2 vs ≤ length vs = qh-apart cast t c1 c2 vs f in
+  bool-cases (has cast v t c1)
+    (λ y. bool-cases (has cast v t c2) (λ z. absurd (f v y z)) (λ z. grind (y, z, rest)))
+    (λ y. grind (y, rest))
+
+-- ---- The cluster
+
+pub record World : Type 0 where
+  pub nodes : List Raft
+  pub net : List Message
+  -- Ghosts, for the proof: each node's term and vote after each of its moves, and the leaders.
+  pub cast : List (ℕ × ℕ × ℕ)
+  pub elected : List (ℕ × ℕ)
+
+-- The node at `k`, with id `k + 1`, is now `s`: what it sent goes to the network.
+abbrev pub put : World → ℕ → Raft → World
+put w k s = record w {
+  nodes = set w.nodes k (record s { msgs = [] });
+  net = w.net ++ s.msgs;
+  cast = w.cast ++ cond (eqb s.vote 0) [] [ (s.id, s.term, s.vote) ];
+  elected = w.elected ++ cond (is_leader s.state) [ (s.id, s.term) ] [] }
+
+abbrev pub put_step : World → ℕ → Message → Option Raft → World
+put_step w k m None = w
+put_step w k m (Some r) = put w k (step r m).0
+
+abbrev pub put_tick : World → ℕ → Option Raft → World
+put_tick w k None = w
+put_tick w k (Some r) = put w k (tick r).0
+
+-- A message, whose fields are 64-bit numbers, to the node it names.
+abbrev pub deliver : World → Message → World
+deliver w m = cond (leb m.term most && leb 1 m.to) (put_step w (m.to - 1) m (nth w.nodes (m.to - 1))) w
+
+abbrev pub deliver_at : World → Option Message → World
+deliver_at w None = w
+deliver_at w (Some m) = deliver w m
+
+pub data Act : Type 0 where
+  -- Delivers the message at this index of the network again.
+  Deliver : ℕ → Act
+  -- Delivers a message from outside, unless it is a granted vote.
+  Inject : Message → Act
+  -- Ticks the node at this index.
+  Tick : ℕ → Act
+
+abbrev pub apply : World → Act → World
+apply w (Deliver i) = deliver_at w (nth w.net i)
+apply w (Inject m) = cond (granted m) w (deliver w m)
+apply w (Tick k) = put_tick w k (nth w.nodes k)
+
+abbrev pub run : World → List Act → World
+run w [] = w
+run w (a ∷ acts) = run (apply w a) acts
+
+-- ---- What holds of every cluster that it reaches
+
+abbrev pub good_node : List ℕ → World → ℕ → Raft → Type 0
+good_node ps w k r = (r.id ≡ suc k) × (ids r.prs.progress ≡ ps) × (r.msgs ≡ []) × (r.term ≤ most)
+  × (vi (has w.cast) r ≡ true) × (r.vote ≢ 0 → has w.cast r.id r.term r.vote ≡ true)
+  × (is_leader r.state ≡ true → has2 w.elected r.id r.term ≡ true)
+
+abbrev pub inv : List ℕ → World → Type 0
+inv ps w =
+  ((k : ℕ) (r : Raft) → nth w.nodes k ≡ Some r → good_node ps w k r)
+  × ((k : ℕ) (r : Raft) (t c : ℕ) → nth w.nodes k ≡ Some r → has w.cast (suc k) t c ≡ true →
+       (t ≤ r.term) × (t ≡ r.term → r.vote ≡ c))
+  × ((v t c1 c2 : ℕ) → has w.cast v t c1 ≡ true → has w.cast v t c2 ≡ true → c1 ≡ c2)
+  × ((v t c : ℕ) → has w.cast v t c ≡ true → c ≢ 0)
+  × ((i : ℕ) (x : Message) → nth w.net i ≡ Some x → granted x ≡ true → x.to ≢ 0 → has w.cast x.from x.term x.to ≡ true)
+  × ((c t : ℕ) → has2 w.elected c t ≡ true → leb (majority (length ps)) (qh w.cast t c ps) ≡ true)
+
+-- A cluster to start from: no message sent, no vote cast, every node a follower that has not voted, with the voters
+-- `ps`.
+abbrev pub fresh : List ℕ → World → Type 0
+fresh ps w = (w.net ≡ []) × (w.cast ≡ []) × (w.elected ≡ [])
+  × ((k : ℕ) (r : Raft) → nth w.nodes k ≡ Some r →
+       (r.id ≡ suc k) × (ids r.prs.progress ≡ ps) × (r.msgs ≡ []) × (r.term ≤ most) × (r.vote ≡ 0) × (r.state ≡ Follower))
+
+-- ---- A cluster to start from has all of it
+
+pub fresh-inv : (ps : List ℕ) (w : World) → fresh ps w → inv ps w
+fresh-inv ps w f =
+  let nodes : (k : ℕ) (r : Raft) → nth w.nodes k ≡ Some r → good_node ps w k r = λ k r h.
+        let a : (r.id ≡ suc k) × (ids r.prs.progress ≡ ps) × (r.msgs ≡ []) × (r.term ≤ most) × (r.vote ≡ 0)
+                × (r.state ≡ Follower) = f.3 k r h in
+        (a.0, a.1, a.2, a.3, grind (a.5), λ nz. absurd (nz a.4), λ l. absurd (grind (l, a.5))) in
+  (nodes,
+   λ k r t c h e. absurd (grind (e, f.1)),
+   λ v t c1 c2 a b. absurd (grind (a, f.1)),
+   λ v t c a. absurd (grind (a, f.1)),
+   λ i x h. absurd (grind (h, f.0)),
+   λ c t a. absurd (grind (a, f.2)))
+
+-- ---- One node moves
+
+abbrev pub unwrap {ℓ} : {A : Type ℓ} → Option A → A → A
+unwrap None d = d
+unwrap (Some x) d = x
+
+pub some-inj {ℓ} : {A : Type ℓ} (a b : A) → Some a ≡ Some b → a ≡ b
+some-inj a b e = ap (λ o. unwrap o a) e
+
+pub has-put : (cast : List (ℕ × ℕ × ℕ)) (a b c0 v t c : ℕ) →
+  has (cast ++ cond (eqb c0 0) [] [ (a, b, c0) ]) v t c ≡ (has cast v t c || (not (eqb c0 0) && eqb a v && eqb b t && eqb c0 c))
+has-put cast a b c0 v t c =
+  bool-cases (eqb c0 0) (λ y. grind (y, has-append cast [] v t c))
+    (λ n. grind (n, has-append cast [ (a, b, c0) ] v t c))
+
+pub has2-put : (el : List (ℕ × ℕ)) (l : Bool) (a b c t : ℕ) →
+  has2 (el ++ cond l [ (a, b) ] []) c t ≡ (has2 el c t || (l && eqb a c && eqb b t))
+has2-put el l a b c t =
+  bool-cases l (λ y. grind (y, has2-append el [ (a, b) ] c t)) (λ n. grind (n, has2-append el [] c t))
+
+pub has-grow : (cast : List (ℕ × ℕ × ℕ)) (a b c0 v t c : ℕ) → has cast v t c ≡ true →
+  has (cast ++ cond (eqb c0 0) [] [ (a, b, c0) ]) v t c ≡ true
+has-grow cast a b c0 v t c h = grind (h, has-put cast a b c0 v t c)
+
+-- What a move of the node at `k`, from `r` to `s`, must keep.
+abbrev pub moves : List ℕ → World → ℕ → Raft → Raft → Type 0
+moves ps w k r s = (nth w.nodes k ≡ Some r) × (s.id ≡ r.id) × (ids s.prs.progress ≡ ids r.prs.progress)
+  × (gm r.id s.term s.vote s.msgs ≡ true) × (tv r s ≡ true) × (vi (has w.cast) s ≡ true)
+
+-- The new vote of the node agrees with the votes it cast before in that term.
+pub old-entry : (ps : List ℕ) (w : World) (k : ℕ) (r s : Raft) (c : ℕ) → inv ps w → moves ps w k r s →
+  has w.cast (suc k) s.term c ≡ true → s.vote ≡ c
+old-entry ps w k r s c I mv h =
+  let a : (s.term ≤ r.term) × (s.term ≡ r.term → r.vote ≡ c) = I.1 k r s.term c mv.0 h in
+  let nz : c ≢ 0 = I.3 (suc k) s.term c h in
+  let le : r.term ≤ s.term = grind (mv.4) in
+  let te : s.term ≡ r.term = omega (a.0, le) in
+  let rv : r.vote ≡ c = a.1 te in
+  grind (mv.4, te, rv, nz)
+
+pub put-inv : (ps : List ℕ) (w : World) (k : ℕ) (r s : Raft) → 1 ≤ length ps → inv ps w → moves ps w k r s →
+  inv ps (put w k s)
+put-inv ps w k r s pn I mv =
+  let G : good_node ps w k r = I.0 k r mv.0 in
+  let el : Bool = is_leader s.state in
+  let cast2 : List (ℕ × ℕ × ℕ) = w.cast ++ cond (eqb s.vote 0) [] [ (s.id, s.term, s.vote) ] in
+  let el2 : List (ℕ × ℕ) = w.elected ++ cond el [ (s.id, s.term) ] [] in
+  let sid : s.id ≡ suc k = mv.1 ∙ G.0 in
+  let s2 : Raft = record s { msgs = [] } in
+  let grow : (v t c : ℕ) → has w.cast v t c ≡ true → has cast2 v t c ≡ true =
+    λ v t c h. has-grow w.cast s.id s.term s.vote v t c h in
+  let mine : s.vote ≢ 0 → has cast2 s.id s.term s.vote ≡ true =
+    λ nz. grind (nz, has-put w.cast s.id s.term s.vote s.id s.term s.vote) in
+  -- The node that moved.
+  let at_k : good_node ps (put w k s) k s2 =
+    (sid, mv.2 ∙ G.1, refl, tv-bound r s mv.4 G.3,
+     vi-mono (has w.cast) (has cast2) s (λ v h. grow v s.term s.id h) mv.5,
+     mine,
+     λ l. grind (l, has2-put w.elected el s.id s.term s.id s.term)) in
+  -- The others.
+  let at_j : (j : ℕ) (x : Raft) → k ≢ j → nth w.nodes j ≡ Some x → good_node ps (put w k s) j x =
+    λ j x ne h.
+      let Gj : good_node ps w j x = I.0 j x h in
+      (Gj.0, Gj.1, Gj.2, Gj.3,
+       vi-mono (has w.cast) (has cast2) x (λ v hv. grow v x.term x.id hv) Gj.4,
+       λ nz. grow x.id x.term x.vote (Gj.5 nz),
+       λ l. grind (Gj.6 l, has2-put w.elected el s.id s.term x.id x.term)) in
+  let nodes : (j : ℕ) (x : Raft) → nth (put w k s).nodes j ≡ Some x → good_node ps (put w k s) j x =
+    λ j x h. bool-cases (eqb k j)
+      (λ y. let kj : k ≡ j = grind (y) in
+            let h2 : nth (set w.nodes k s2) k ≡ Some x = subst (λ i. nth (set w.nodes k s2) i ≡ Some x) (sym kj) h in
+            let xs : s2 ≡ x = some-inj s2 x (sym (nth-set-same w.nodes k r s2 mv.0) ∙ h2) in
+            subst (λ i. good_node ps (put w k s) i x) kj (subst (λ z. good_node ps (put w k s) k z) xs at_k))
+      (λ n. let ne : k ≢ j = λ e. grind (n, e) in
+            at_j j x ne (sym (nth-set-other w.nodes k j s2 ne) ∙ h)) in
+  -- The votes cast, as each node remembers them.
+  let cast_ok : (j : ℕ) (x : Raft) (t c : ℕ) → nth (put w k s).nodes j ≡ Some x → has cast2 (suc j) t c ≡ true →
+       (t ≤ x.term) × (t ≡ x.term → x.vote ≡ c) =
+    λ j x t c h hc. bool-cases (eqb k j)
+      (λ y. let kj : k ≡ j = grind (y) in
+            let h2 : nth (set w.nodes k s2) k ≡ Some x = subst (λ i. nth (set w.nodes k s2) i ≡ Some x) (sym kj) h in
+            let xs : s2 ≡ x = some-inj s2 x (sym (nth-set-same w.nodes k r s2 mv.0) ∙ h2) in
+            let hc2 : has cast2 (suc k) t c ≡ true = subst (λ i. has cast2 (suc i) t c ≡ true) (sym kj) hc in
+            let le : r.term ≤ s.term = grind (mv.4) in
+            let res : (t ≤ s.term) × (t ≡ s.term → s.vote ≡ c) =
+              bool-cases (has w.cast (suc k) t c)
+                (λ old. let a : (t ≤ r.term) × (t ≡ r.term → r.vote ≡ c) = I.1 k r t c mv.0 old in
+                        (omega (a.0, le),
+                         λ te. old-entry ps w k r s c I mv (subst (λ i. has w.cast (suc k) i c ≡ true) te old)))
+                (λ old. let nw : (not (eqb s.vote 0) && eqb s.id (suc k) && eqb s.term t && eqb s.vote c) ≡ true =
+                          grind (old, hc2, has-put w.cast s.id s.term s.vote (suc k) t c) in
+                        (grind (nw), λ te. grind (nw))) in
+            subst (λ z. (t ≤ z.term) × (t ≡ z.term → z.vote ≡ c)) xs res)
+      (λ n. let ne : k ≢ j = λ e. grind (n, e) in
+            let hx : nth w.nodes j ≡ Some x = sym (nth-set-other w.nodes k j s2 ne) ∙ h in
+            let old : has w.cast (suc j) t c ≡ true =
+              grind (hc, has-put w.cast s.id s.term s.vote (suc j) t c, sid, n) in
+            I.1 j x t c hx old) in
+  -- One candidate for each voter and term.
+  let one : (v t c1 c2 : ℕ) → has cast2 v t c1 ≡ true → has cast2 v t c2 ≡ true → c1 ≡ c2 =
+    λ v t c1 c2 a b.
+      let pa : has cast2 v t c1 ≡ (has w.cast v t c1 || (not (eqb s.vote 0) && eqb s.id v && eqb s.term t && eqb s.vote c1)) =
+        has-put w.cast s.id s.term s.vote v t c1 in
+      let pb : has cast2 v t c2 ≡ (has w.cast v t c2 || (not (eqb s.vote 0) && eqb s.id v && eqb s.term t && eqb s.vote c2)) =
+        has-put w.cast s.id s.term s.vote v t c2 in
+      bool-cases (has w.cast v t c1)
+        (λ o1. bool-cases (has w.cast v t c2)
+           (λ o2. I.2 v t c1 c2 o1 o2)
+           (λ o2. let nw : (eqb s.id v && eqb s.term t && eqb s.vote c2) ≡ true = grind (o2, b, pb) in
+                  let o1k : has w.cast (suc k) s.term c1 ≡ true = grind (o1, nw, sid) in
+                  grind (nw, old-entry ps w k r s c1 I mv o1k)))
+        (λ o1. bool-cases (has w.cast v t c2)
+           (λ o2. let nw : (eqb s.id v && eqb s.term t && eqb s.vote c1) ≡ true = grind (o1, a, pa) in
+                  let o2k : has w.cast (suc k) s.term c2 ≡ true = grind (o2, nw, sid) in
+                  grind (nw, old-entry ps w k r s c2 I mv o2k))
+           (λ o2. grind (o1, o2, a, b, pa, pb))) in
+  let nonzero : (v t c : ℕ) → has cast2 v t c ≡ true → c ≢ 0 =
+    λ v t c h. bool-cases (has w.cast v t c) (λ o. I.3 v t c o)
+      (λ o. λ z. grind (o, h, z, has-put w.cast s.id s.term s.vote v t c)) in
+  -- Each granted vote in the network was cast.
+  let sent_ok : (i : ℕ) (x : Message) → nth (w.net ++ s.msgs) i ≡ Some x → granted x ≡ true → x.to ≢ 0 →
+       has cast2 x.from x.term x.to ≡ true =
+    λ i x h g nz.
+      elim (nth-gm r.id s.term s.vote w.net s.msgs i x mv.3 h) [
+        inl old ↦ grow x.from x.term x.to (I.4 i x old g nz)
+      | inr nw ↦
+          let f : (eqb x.from r.id && eqb x.term s.term && eqb x.to s.vote) ≡ true = grind (nw, g) in
+          let vz : s.vote ≢ 0 = λ z. nz (grind (f, z)) in
+          grind (f, mv.1, mine vz) ] in
+  -- Each leader had a majority of votes in its term.
+  let leaders : (c t : ℕ) → has2 el2 c t ≡ true → leb (majority (length ps)) (qh cast2 t c ps) ≡ true =
+    λ c t h. bool-cases (has2 w.elected c t)
+      (λ o. grind (I.5 c t o, qh-mono w.cast (cond (eqb s.vote 0) [] [ (s.id, s.term, s.vote) ]) t c ps))
+      (λ o. let nw : (el && eqb s.id c && eqb s.term t) ≡ true = grind (o, h, has2-put w.elected el s.id s.term c t) in
+            let v2 : vi (has cast2) s ≡ true = vi-mono (has w.cast) (has cast2) s (λ v hv. grow v s.term s.id hv) mv.5 in
+            let vs : s.vote ≡ s.id = grind (nw, v2) in
+            let self : has cast2 s.id s.term s.id ≡ true = grind (vs, mine (λ z. grind (z, vs, sid))) in
+            let q : leb (majority (length ps)) (qc (has cast2) s.term s.id ps) ≡ true =
+              grind (nw, v2, mv.2, G.1, pn) in
+            grind (nw, q, qc-qh cast2 s.term s.id ps self)) in
+  (nodes, cast_ok, one, nonzero, sent_ok, leaders)
+
+-- ---- Each action keeps it
+
+pub put_step-inv : (ps : List ℕ) (w : World) (k : ℕ) (m : Message) (o : Option Raft) → 1 ≤ length ps → inv ps w →
+  nth w.nodes k ≡ o → m.term ≤ most → suc k ≡ m.to →
+  (granted m ≡ true → m.to ≢ 0 → has w.cast m.from m.term m.to ≡ true) → inv ps (put_step w k m o)
+put_step-inv ps w k m None pn I h le to hg = I
+put_step-inv ps w k m (Some r) pn I h le to hg =
+  let G : good_node ps w k r = I.0 k r h in
+  let s : Raft = (step r m).0 in
+  let x : kx r s = step-kx r m in
+  let nz : r.id ≢ 0 = λ e. grind (e, G.0) in
+  let g : gm r.id s.term s.vote s.msgs ≡ true =
+    let a : gm s.id s.term s.vote s.msgs ≡ true = x.2 (grind (G.2)) in grind (a, x.0) in
+  let hv : granted m ≡ true → has w.cast m.from m.term r.id ≡ true =
+    λ gr. grind (hg gr (λ e. grind (e, to)), G.0, to) in
+  put-inv ps w k r s pn I (h, x.0, x.1, g, step-tv r m G.3 le, step-vi (has w.cast) r m G.4 nz hv)
+
+pub deliver-inv : (ps : List ℕ) (w : World) (m : Message) → 1 ≤ length ps → inv ps w →
+  (granted m ≡ true → m.to ≢ 0 → has w.cast m.from m.term m.to ≡ true) → inv ps (deliver w m)
+deliver-inv ps w m pn I hg =
+  bool-cases (leb m.term most && leb 1 m.to)
+    (λ y. let le : m.term ≤ most = grind (y) in
+          let to : suc (m.to - 1) ≡ m.to = grind (y) in
+          let a : inv ps (put_step w (m.to - 1) m (nth w.nodes (m.to - 1))) =
+            put_step-inv ps w (m.to - 1) m (nth w.nodes (m.to - 1)) pn I refl le to hg in
+          let e : deliver w m ≡ put_step w (m.to - 1) m (nth w.nodes (m.to - 1)) = grind (y) in
+          subst (λ z. inv ps z) (sym e) a)
+    (λ n. let e : deliver w m ≡ w = grind (n) in subst (λ z. inv ps z) (sym e) I)
+
+pub deliver_at-inv : (ps : List ℕ) (w : World) (i : ℕ) (o : Option Message) → 1 ≤ length ps → inv ps w →
+  nth w.net i ≡ o → inv ps (deliver_at w o)
+deliver_at-inv ps w i None pn I h = I
+deliver_at-inv ps w i (Some m) pn I h = deliver-inv ps w m pn I (λ g nz. I.4 i m h g nz)
+
+pub put_tick-inv : (ps : List ℕ) (w : World) (k : ℕ) (o : Option Raft) → 1 ≤ length ps → inv ps w →
+  nth w.nodes k ≡ o → inv ps (put_tick w k o)
+put_tick-inv ps w k None pn I h = I
+put_tick-inv ps w k (Some r) pn I h =
+  let G : good_node ps w k r = I.0 k r h in
+  let s : Raft = (tick r).0 in
+  let x : kv r s = tick-kv r in
+  let nz : r.id ≢ 0 = λ e. grind (e, G.0) in
+  let g : gm r.id s.term s.vote s.msgs ≡ true = ng-gm r.id s.term s.vote s.msgs (x.2 (grind (G.2))) in
+  put-inv ps w k r s pn I (h, x.0, x.1, g, tick-tv r G.3, tick-vi (has w.cast) r G.4 nz)
+
+pub apply-inv : (ps : List ℕ) (w : World) (a : Act) → 1 ≤ length ps → inv ps w → inv ps (apply w a)
+apply-inv ps w (Deliver i) pn I = deliver_at-inv ps w i (nth w.net i) pn I refl
+apply-inv ps w (Inject m) pn I =
+  bool-cases (granted m)
+    (λ y. let e : apply w (Inject m) ≡ w = grind (y) in subst (λ z. inv ps z) (sym e) I)
+    (λ n. let e : apply w (Inject m) ≡ deliver w m = grind (n) in
+          subst (λ z. inv ps z) (sym e) (deliver-inv ps w m pn I (λ g. absurd (grind (g, n)))))
+apply-inv ps w (Tick k) pn I = put_tick-inv ps w k (nth w.nodes k) pn I refl
+
+pub run-inv : (ps : List ℕ) (w : World) (acts : List Act) → 1 ≤ length ps → inv ps w → inv ps (run w acts)
+run-inv ps w [] pn I = I
+run-inv ps w (a ∷ acts) pn I = run-inv ps (apply w a) acts pn (apply-inv ps w a pn I)
+
+-- ---- Election safety
+
+pub maj2 : (n : ℕ) → n < majority n + majority n
+maj2 n = let e : majority n ≡ n / 2 + 1 = refl in omega (e)
+
+-- In a cluster that starts fresh, with at least one voter, no term ever has two leaders, whatever the network does.
+pub one-leader : (ps : List ℕ) (w : World) (acts : List Act) (c1 c2 t : ℕ) → fresh ps w → 1 ≤ length ps →
+  has2 (run w acts).elected c1 t ≡ true → has2 (run w acts).elected c2 t ≡ true → c1 ≡ c2
+one-leader ps w acts c1 c2 t f pn a b =
+  let I : inv ps (run w acts) = run-inv ps w acts pn (fresh-inv ps w f) in
+  let cast : List (ℕ × ℕ × ℕ) = (run w acts).cast in
+  let q1 : leb (majority (length ps)) (qh cast t c1 ps) ≡ true = I.5 c1 t a in
+  let q2 : leb (majority (length ps)) (qh cast t c2 ps) ≡ true = I.5 c2 t b in
+  bool-cases (eqb c1 c2) (λ y. grind (y))
+    (λ n. let apart : qh cast t c1 ps + qh cast t c2 ps ≤ length ps =
+            qh-apart cast t c1 c2 ps (λ v h1 h2. grind (n, I.2 v t c1 c2 h1 h2)) in
+          let m1 : majority (length ps) ≤ qh cast t c1 ps = grind (q1) in
+          let m2 : majority (length ps) ≤ qh cast t c2 ps = grind (q2) in
+          absurd (omega (m1, m2, apart, maj2 (length ps))))
+
+-- So two nodes that lead in the same term are one node.
+pub one-leader-now : (ps : List ℕ) (w : World) (acts : List Act) (j1 j2 : ℕ) (r1 r2 : Raft) → fresh ps w →
+  1 ≤ length ps → nth (run w acts).nodes j1 ≡ Some r1 → nth (run w acts).nodes j2 ≡ Some r2 →
+  r1.state ≡ Leader → r2.state ≡ Leader → r1.term ≡ r2.term → j1 ≡ j2
+one-leader-now ps w acts j1 j2 r1 r2 f pn h1 h2 l1 l2 te =
+  let I : inv ps (run w acts) = run-inv ps w acts pn (fresh-inv ps w f) in
+  let G1 : good_node ps (run w acts) j1 r1 = I.0 j1 r1 h1 in
+  let G2 : good_node ps (run w acts) j2 r2 = I.0 j2 r2 h2 in
+  let a : has2 (run w acts).elected r1.id r1.term ≡ true = G1.6 (grind (l1)) in
+  let b : has2 (run w acts).elected r2.id r1.term ≡ true = grind (G2.6 (grind (l2)), te) in
+  let e : r1.id ≡ r2.id = one-leader ps w acts r1.id r2.id r1.term f pn a b in
+  grind (e, G1.0, G2.0)
