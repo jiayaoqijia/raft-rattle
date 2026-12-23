@@ -1,0 +1,121 @@
+// Copyright 2026 The raft-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Three nodes in memory elect a leader and agree on two entries. The messages go from node to node through a list,
+//! and each node stores what its ready asks for in its own MemStorage. `deliver` proves, from the library's theorems,
+//! that whatever message comes, the term and the commit index of the node do not fall.
+
+#![targets("x86_64-linux")]
+
+use log::{Error, MemStorage};
+use raft::{Config, Message, RawNode, StateRole};
+
+/// Steps `m` into node `n`. Whatever it is, the term does not fall, nor does the commit index, and a node that has
+/// voted keeps its vote in its term.
+#[total]
+pub fn deliver(n: &mut RawNode, m: &Message) -> Result<(), Error>
+    ensures term { n.old.raft.term ≤ n.new.raft.term }
+    ensures commit { n.old.raft.raft_log.committed ≤ n.new.raft.raft_log.committed }
+    ensures vote { n.new.raft.term ≡ n.old.raft.term → n.old.raft.vote ≢ 0 → n.new.raft.vote ≡ n.old.raft.vote }
+{
+    // The term and the vote as u64, which gives the proof their bounds.
+    let _ = (n.raft().term(), m.term, m.index);
+    n.step(m)
+}
+
+/// Runs a ready cycle on `n`: stores what it asks, and puts its messages on the network.
+fn cycle(n: &mut RawNode, net: &mut Vec<Message>) {
+    if !n.has_ready() {
+        return;
+    }
+    let mut rd = n.ready();
+    let mut sent = rd.take_messages();
+    if !rd.entries().is_empty() {
+        let _ = n.mut_store().append(rd.entries());
+    }
+    if let Some(h) = rd.hs() {
+        n.mut_store().set_hardstate(h);
+    }
+    for m in rd.take_persisted_messages() {
+        sent.push(m);
+    }
+    let mut light = n.advance(rd);
+    for m in light.take_messages() {
+        sent.push(m);
+    }
+    n.advance_apply();
+    for m in sent {
+        net.push(m);
+    }
+}
+
+/// Runs ready cycles and delivers messages until the network is quiet.
+fn settle(nodes: &mut Vec<RawNode>, net: &mut Vec<Message>) {
+    let mut rounds = 0;
+    while rounds < 100 {
+        for n in nodes.iter_mut() {
+            cycle(n, net);
+        }
+        if net.is_empty() {
+            return;
+        }
+        let batch: Vec<Message> = net.drain(..).collect();
+        for m in batch {
+            if m.to >= 1 {
+                if let Some(n) = nodes.get_mut(m.to as usize - 1) {
+                    let _ = deliver(n, &m);
+                }
+            }
+        }
+        rounds += 1;
+    }
+}
+
+fn role(r: StateRole) -> &'static str {
+    match r {
+        StateRole::Follower => "follower",
+        StateRole::Candidate => "candidate",
+        StateRole::Leader => "leader",
+        StateRole::PreCandidate => "precandidate",
+    }
+}
+
+#[unconfined]
+fn main() {
+    let voters = vec![1, 2, 3];
+    let mut nodes: Vec<RawNode> = Vec::new();
+    for id in 1..4 {
+        let mut c = Config::new(id);
+        c.election_tick = 10;
+        c.heartbeat_tick = 3;
+        c.pre_vote = true;
+        match RawNode::new(&c, MemStorage::new_with_conf_state(voters.clone())) {
+            Ok(n) => nodes.push(n),
+            Err(_) => return,
+        }
+    }
+    let mut net: Vec<Message> = Vec::new();
+    if let Some(first) = nodes.get_mut(0) {
+        let _ = first.campaign();
+    }
+    settle(&mut nodes, &mut net);
+    if let Some(first) = nodes.get_mut(0) {
+        let _ = first.propose(Vec::new(), b"x = 1".to_vec());
+        let _ = first.propose(Vec::new(), b"y = 2".to_vec());
+    }
+    settle(&mut nodes, &mut net);
+    if let Some(first) = nodes.get_mut(0) {
+        for _ in 0..3 {
+            first.tick();
+        }
+    }
+    settle(&mut nodes, &mut net);
+    let mut k = 0;
+    while k < nodes.len() {
+        let r = nodes[k].raft();
+        let l = r.raft_log();
+        println!("node {}: {} in term {}, leader {}, last index {}, committed {}, applied {}", k + 1, role(r.state()),
+            r.term(), r.leader_id(), l.last_index(), l.committed, l.applied);
+        k += 1;
+    }
+}

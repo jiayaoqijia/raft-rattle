@@ -1,0 +1,297 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The log of raft 0.7.0, as definitions: the entries in memory (`MemStorage`), the entries not yet stored
+-- (`Unstable`), and the log over both (`RaftLog`). Each function of `log/src/lib.rt` has the definition of the same
+-- name here, and its contract says that it computes it. A function that changes its value gives the new value first.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, max, min, not, take,
+    drop, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ⊤
+from native.List use get_or
+from Rattle.log.types use Error, Compacted, Unavailable
+
+-- ---- Numbers
+
+abbrev pub most : ℕ
+most = 18446744073709551615
+
+-- `+` on `u64` that stops at the largest value.
+abbrev pub sadd : ℕ → ℕ → ℕ
+sadd a b = min (a + b) most
+
+-- ---- Entries and the hard state
+
+pub record Entry : Type 0 where
+  pub term : ℕ
+  pub index : ℕ
+  pub «data» : List ℕ
+  pub context : List ℕ
+
+abbrev pub blank : Entry
+blank = record { term = 0; index = 0; «data» = []; context = [] }
+
+abbrev pub at : List Entry → ℕ → Entry
+at es i = get_or es i blank
+
+-- The entries of `es` from `lo` up to `hi`.
+abbrev pub between : List Entry → ℕ → ℕ → List Entry
+between es lo hi = take (hi - lo) (drop lo es)
+
+pub record HardState : Type 0 where
+  pub term : ℕ
+  pub vote : ℕ
+  pub commit : ℕ
+
+abbrev pub hs_default : HardState
+hs_default = record { term = 0; vote = 0; commit = 0 }
+
+pub record RaftState : Type 0 where
+  pub hard_state : HardState
+  pub voters : List ℕ
+
+-- ---- MemStorage
+
+pub record Store : Type 0 where
+  pub hard_state : HardState
+  pub voters : List ℕ
+  pub entries : List Entry
+
+abbrev pub store_new_with_conf_state : List ℕ → Store
+store_new_with_conf_state voters = record { hard_state = hs_default; voters = voters; entries = [] }
+
+abbrev pub store_initial_state : Store → RaftState
+store_initial_state s = record { hard_state = s.hard_state; voters = s.voters }
+
+abbrev pub store_set_hardstate : Store → HardState → Store
+store_set_hardstate s hs = record s { hard_state = hs }
+
+abbrev pub store_first_index : Store → ℕ
+store_first_index s = cond (eqb (length s.entries) 0) 1 (at s.entries 0).index
+
+abbrev pub store_last_index : Store → ℕ
+store_last_index s = cond (eqb (length s.entries) 0) 0 (at s.entries (length s.entries - 1)).index
+
+abbrev pub store_term : Store → ℕ → Result ℕ Error
+store_term s idx =
+  cond (eqb idx 0) (Ok 0)
+    (cond (ltb idx (store_first_index s)) (Err Compacted)
+      (cond (ltb (store_last_index s) idx || leb (length s.entries) (idx - store_first_index s)) (Err Unavailable)
+        (Ok (at s.entries (idx - store_first_index s)).term)))
+
+abbrev pub store_entries : Store → ℕ → ℕ → Result (List Entry) Error
+store_entries s low high =
+  cond (ltb low (store_first_index s)) (Err Compacted)
+    (cond (ltb high low || ltb (sadd (store_last_index s) 1) high
+           || ltb (length s.entries) (high - store_first_index s)) (Err Unavailable)
+      (Ok (between s.entries (low - store_first_index s) (high - store_first_index s))))
+
+abbrev pub store_append : Store → List Entry → Store × Result ⊤ Error
+store_append s [] = (s, Ok tt)
+store_append s (e ∷ es) =
+  cond (ltb e.index (store_first_index s)) (s, Err Compacted)
+    (cond (ltb (sadd (store_last_index s) 1) e.index) (s, Err Unavailable)
+      (record s { entries = take (e.index - store_first_index s) s.entries ++ (e ∷ es) }, Ok tt))
+
+abbrev pub store_has_entry_at : Store → ℕ → Bool
+store_has_entry_at s index =
+  not (eqb (length s.entries) 0) && leb (store_first_index s) index && leb index (store_last_index s)
+
+abbrev pub store_commit_to : Store → ℕ → Store × Result ⊤ Error
+store_commit_to s index =
+  cond (store_has_entry_at s index && ltb (index - store_first_index s) (length s.entries))
+    (record s { hard_state = record s.hard_state {
+       commit = index; term = (at s.entries (index - store_first_index s)).term } }, Ok tt)
+    (s, Err Unavailable)
+
+-- ---- Unstable
+
+pub record Unstable : Type 0 where
+  pub entries : List Entry
+  pub offset : ℕ
+
+abbrev pub unstable_new : ℕ → Unstable
+unstable_new offset = record { entries = []; offset = offset }
+
+abbrev pub unstable_maybe_last_index : Unstable → Option ℕ
+unstable_maybe_last_index u = cond (eqb (length u.entries) 0) None (Some (sadd u.offset (length u.entries) - 1))
+
+abbrev pub unstable_maybe_term : Unstable → ℕ → Option ℕ
+unstable_maybe_term u idx =
+  cond (ltb idx u.offset || eqb (length u.entries) 0) None
+    (cond (ltb (sadd u.offset (length u.entries) - 1) idx || leb (length u.entries) (idx - u.offset)) None
+      (Some (at u.entries (idx - u.offset)).term))
+
+-- ---- RaftLog
+
+pub record Log : Type 0 where
+  pub store : Store
+  pub unstable : Unstable
+  pub committed : ℕ
+  pub persisted : ℕ
+  pub applied : ℕ
+
+abbrev pub first_index : Log → ℕ
+first_index l = store_first_index l.store
+
+abbrev pub or_store : Option ℕ → ℕ → ℕ
+or_store None n = n
+or_store (Some i) _ = i
+
+abbrev pub last_index : Log → ℕ
+last_index l = or_store (unstable_maybe_last_index l.unstable) (store_last_index l.store)
+
+abbrev pub or_stored : Option ℕ → Result ℕ Error → Result ℕ Error
+or_stored None r = r
+or_stored (Some t) _ = Ok t
+
+abbrev pub term : Log → ℕ → Result ℕ Error
+term l idx =
+  cond (ltb idx (first_index l - 1) || ltb (last_index l) idx) (Ok 0)
+    (or_stored (unstable_maybe_term l.unstable idx) (store_term l.store idx))
+
+-- The crate stops when the last entry is not the one given; this leaves the entries as they are.
+abbrev pub unstable_stable_entries : Unstable → ℕ → ℕ → Unstable
+unstable_stable_entries u index term =
+  cond (eqb (length u.entries) 0) u
+    (cond (eqb (at u.entries (length u.entries - 1)).index index
+           && eqb (at u.entries (length u.entries - 1)).term term)
+      (record { entries = []; offset = sadd index 1 }) u)
+
+abbrev pub unstable_truncate_and_append : Unstable → List Entry → Unstable
+unstable_truncate_and_append u [] = u
+unstable_truncate_and_append u (e ∷ es) =
+  cond (eqb e.index (sadd u.offset (length u.entries))) (record u { entries = u.entries ++ (e ∷ es) })
+    (cond (leb e.index u.offset) (record { entries = e ∷ es; offset = e.index })
+      (cond (ltb (sadd u.offset (length u.entries)) e.index) u
+        (record u { entries = take (e.index - u.offset) u.entries ++ (e ∷ es) })))
+
+abbrev pub unstable_slice : Unstable → ℕ → ℕ → List Entry
+unstable_slice u lo hi =
+  cond (ltb hi lo || ltb lo u.offset || ltb (length u.entries) (hi - u.offset)) []
+    (between u.entries (lo - u.offset) (hi - u.offset))
+
+abbrev pub new : Store → Log
+new s = record {
+  store = s; unstable = unstable_new (sadd (store_last_index s) 1);
+  committed = store_first_index s - 1; persisted = store_last_index s; applied = store_first_index s - 1 }
+
+abbrev pub ok_or_zero : Result ℕ Error → ℕ
+ok_or_zero (Ok t) = t
+ok_or_zero (Err _) = 0
+
+abbrev pub last_term : Log → ℕ
+last_term l = ok_or_zero (term l (last_index l))
+
+abbrev pub is_ok_eq : Result ℕ Error → ℕ → Bool
+is_ok_eq (Ok t) term = eqb t term
+is_ok_eq (Err _) _ = false
+
+abbrev pub match_term : Log → ℕ → ℕ → Bool
+match_term l idx t = is_ok_eq (term l idx) t
+
+abbrev pub find_conflict : Log → List Entry → ℕ
+find_conflict l [] = 0
+find_conflict l (e ∷ es) = cond (match_term l e.index e.term) (find_conflict l es) e.index
+
+abbrev pub is_err : Result ℕ Error → Bool
+is_err (Ok _) = false
+is_err (Err _) = true
+
+-- From `index`, back to the last entry whose term is at most `t`, with `fuel` steps left.
+abbrev pub conflict_back : Log → ℕ → ℕ → ℕ → ℕ × Option ℕ
+conflict_back l index t zero = (index, None)
+conflict_back l index t (suc fuel) =
+  cond (is_err (term l index)) (index, None)
+    (cond (ltb t (ok_or_zero (term l index))) (conflict_back l (index - 1) t fuel)
+      (index, Some (ok_or_zero (term l index))))
+
+abbrev pub find_conflict_by_term : Log → ℕ → ℕ → ℕ × Option ℕ
+find_conflict_by_term l index t = cond (ltb (last_index l) index) (index, None) (conflict_back l index t (sadd index 1))
+
+-- The crate stops when `to` is past the last entry; this leaves the log as it is.
+abbrev pub commit_to : Log → ℕ → Log
+commit_to l to = cond (ltb l.committed to && leb to (last_index l)) (record l { committed = to }) l
+
+abbrev pub append : Log → List Entry → Log
+append l [] = l
+append l (e ∷ es) =
+  cond (eqb e.index 0 || ltb (e.index - 1) l.committed) l
+    (record l { unstable = unstable_truncate_and_append l.unstable (e ∷ es) })
+
+-- Whether `es` are numbered from `prev + 1` on, one by one, each with a term.
+abbrev pub numbered : ℕ → List Entry → Bool
+numbered prev [] = true
+numbered prev (e ∷ es) = not (eqb prev most) && eqb e.index (prev + 1) && not (eqb e.term 0) && numbered (prev + 1) es
+
+abbrev pub keep_from : Log → ℕ → ℕ → List Entry → Log
+keep_from l conflict idx ents =
+  cond (eqb conflict 0) l
+    (record (append l (drop (conflict - sadd idx 1) ents)) { persisted = min l.persisted (conflict - 1) })
+
+abbrev pub appended : Log → ℕ → ℕ → List Entry → ℕ → Log × Option (ℕ × ℕ)
+appended l idx committed ents conflict =
+  cond (not (eqb conflict 0) && leb conflict l.committed) (l, None)
+    (commit_to (keep_from l conflict idx ents) (min committed (sadd idx (length ents))),
+     Some (conflict, sadd idx (length ents)))
+
+-- The crate stops at a conflict at or before the commit index, and takes entries that are not numbered from
+-- `idx + 1` on, or an `idx` past the last entry; this refuses them.
+abbrev pub maybe_append : Log → ℕ → ℕ → ℕ → List Entry → Log × Option (ℕ × ℕ)
+maybe_append l idx t committed ents =
+  cond (ltb (last_index l) idx || not (numbered idx ents) || not (match_term l idx t)) (l, None)
+    (appended l idx committed ents (find_conflict l ents))
+
+abbrev pub applied_to : Log → ℕ → Log
+applied_to l idx =
+  cond (eqb idx 0 || ltb (min l.committed l.persisted) idx || ltb idx l.applied) l (record l { applied = idx })
+
+abbrev pub stable_entries : Log → ℕ → ℕ → Log
+stable_entries l index t = record l { unstable = unstable_stable_entries l.unstable index t }
+
+abbrev pub stored_part : Log → ℕ → ℕ → Result (List Entry) Error → Result (List Entry) Error
+stored_part l low high (Err e) = Err e
+stored_part l low high (Ok es) =
+  cond (ltb (length es) (min high l.unstable.offset - low)) (Ok es)
+    (Ok (es ++ cond (ltb l.unstable.offset high) (unstable_slice l.unstable (max low l.unstable.offset) high) []))
+
+abbrev pub slice : Log → ℕ → ℕ → Result (List Entry) Error
+slice l low high =
+  cond (ltb high low) (Err Unavailable)
+    (cond (ltb low (first_index l)) (Err Compacted)
+      (cond (ltb (sadd (last_index l) 1) high) (Err Unavailable)
+        (cond (eqb low high) (Ok [])
+          (cond (ltb low l.unstable.offset)
+            (stored_part l low high (store_entries l.store low (min high l.unstable.offset)))
+            (Ok (unstable_slice l.unstable (max low l.unstable.offset) high))))))
+
+abbrev pub entries : Log → ℕ → Result (List Entry) Error
+entries l idx = cond (ltb (last_index l) idx) (Ok []) (slice l idx (sadd (last_index l) 1))
+
+abbrev pub is_up_to_date : Log → ℕ → ℕ → Bool
+is_up_to_date l li t = ltb (last_term l) t || (eqb t (last_term l) && leb (last_index l) li)
+
+abbrev pub ok_list : Result (List Entry) Error → Option (List Entry)
+ok_list (Ok es) = Some es
+ok_list (Err _) = None
+
+abbrev pub next_entries_since : Log → ℕ → Option (List Entry)
+next_entries_since l since =
+  cond (ltb (max (sadd since 1) (first_index l)) (sadd (min l.committed l.persisted) 1))
+    (ok_list (slice l (max (sadd since 1) (first_index l)) (sadd (min l.committed l.persisted) 1))) None
+
+abbrev pub has_next_entries_since : Log → ℕ → Bool
+has_next_entries_since l since = ltb (max (sadd since 1) (first_index l)) (sadd (min l.committed l.persisted) 1)
+
+abbrev pub maybe_commit : Log → ℕ → ℕ → Log × Bool
+maybe_commit l max_index t =
+  cond (ltb l.committed max_index && match_term l max_index t) (commit_to l max_index, true) (l, false)
+
+abbrev pub maybe_persist : Log → ℕ → ℕ → Log × Bool
+maybe_persist l index t =
+  cond (ltb l.persisted index && ltb index l.unstable.offset && is_ok_eq (store_term l.store index) t)
+    (record l { persisted = index }, true) (l, false)
+
+abbrev pub commit_info : Log → ℕ × ℕ
+commit_info l = (l.committed, ok_or_zero (term l l.committed))

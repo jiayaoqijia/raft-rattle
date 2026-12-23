@@ -1,0 +1,72 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.tracker.crate.given use impl-Inflights-free_to-given, impl-ProgressTracker-new-given,
+    impl-ProgressTracker-position-given, impl-ProgressTracker-acked_count-given,
+    impl-ProgressTracker-maximal_committed_index-given, impl-ProgressTracker-vote_of-given,
+    impl-ProgressTracker-tally_votes-given, impl-ProgressTracker-quorum_recently_active-given
+from Rattle.tracker.specs use freed, add_voters, position_from, acked_count, best_acked, majority, vote_of, yes_count,
+    missing_count, active_count, deactivated
+from RattleGenerated.Prelude use ℕ, Bool, List, [], cond, false, length, max, ◌≡◌, ◌≤◌, ◌-◌, ◌+◌, ◌++◌, ◌<◌
+
+abbrev pub impl-Inflights-free_to {𝓁} : impl-Inflights-free_to-given {𝓁, _}
+impl-Inflights-free_to = record {
+  loop-x = λ now. (now.out ++ cond now.keeping now.x-iterator (freed now.x-iterator now.to)
+                   ≡ freed now.self.old.buffer now.to)
+                  × (now.keeping ≡ false → now.out ≡ [])
+                  × (now.self.old ≡ now.args.self.old);
+}
+
+abbrev pub impl-ProgressTracker-new {𝓁} : impl-ProgressTracker-new-given {𝓁, _}
+impl-ProgressTracker-new = record {
+  loop-id = λ now. (add_voters now.t.progress now.id-iterator now.next_idx now.max_inflight
+                    ≡ add_voters [] now.voters.now now.next_idx now.max_inflight)
+                   × (now.t.votes ≡ []) × (now.t.max_inflight ≡ now.max_inflight);
+}
+
+abbrev pub impl-ProgressTracker-position {𝓁} : impl-ProgressTracker-position-given {𝓁, _}
+impl-ProgressTracker-position = record {
+  loop-x = λ now. (position_from now.x-iterator now.id now.k ≡ position_from now.self.now.progress now.id 0)
+                  × (now.k + length now.x-iterator ≡ length now.self.now.progress);
+}
+
+abbrev pub impl-ProgressTracker-acked_count {𝓁} : impl-ProgressTracker-acked_count-given {𝓁, _}
+impl-ProgressTracker-acked_count = record {
+  loop-x = λ now. (now.count + acked_count now.x-iterator now.v ≡ acked_count now.self.now.progress now.v)
+                  × (now.count + length now.x-iterator ≤ length now.self.now.progress);
+}
+
+abbrev pub impl-ProgressTracker-maximal_committed_index {𝓁} : impl-ProgressTracker-maximal_committed_index-given {𝓁, _}
+impl-ProgressTracker-maximal_committed_index = record {
+  loop-x = λ now. (max now.best (best_acked now.self.now.progress now.x-iterator)
+                   ≡ best_acked now.self.now.progress now.self.now.progress)
+                  × (now.q ≡ majority (length now.self.now.progress));
+}
+
+abbrev pub impl-ProgressTracker-vote_of {𝓁} : impl-ProgressTracker-vote_of-given {𝓁, _}
+impl-ProgressTracker-vote_of = record {
+  loop-v = λ now. vote_of now.v-iterator now.id ≡ vote_of now.self.now.votes now.id;
+}
+
+abbrev pub impl-ProgressTracker-tally_votes {𝓁} : impl-ProgressTracker-tally_votes-given {𝓁, _}
+impl-ProgressTracker-tally_votes = record {
+  loop-x = λ now. (now.yes + yes_count now.x-iterator now.self.now.votes
+                   ≡ yes_count now.self.now.progress now.self.now.votes)
+                  × (now.missing + missing_count now.x-iterator now.self.now.votes
+                   ≡ missing_count now.self.now.progress now.self.now.votes)
+                  × (now.yes + now.missing + length now.x-iterator ≤ length now.self.now.progress);
+}
+
+abbrev pub impl-ProgressTracker-quorum_recently_active {𝓁} : impl-ProgressTracker-quorum_recently_active-given {𝓁, _}
+impl-ProgressTracker-quorum_recently_active = record {
+  loop-x = λ now. (now.out ++ deactivated now.x-iterator now.perspective_of
+                   ≡ deactivated now.self.old.progress now.perspective_of)
+                  × (now.active + active_count now.x-iterator now.perspective_of
+                   ≡ active_count now.self.old.progress now.perspective_of)
+                  × (length now.out + length now.x-iterator ≡ length now.self.old.progress)
+                  × (now.active ≤ length now.out)
+                  × (now.self.old ≡ now.args.self.old);
+}

@@ -1,0 +1,499 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- For one node, whatever messages and ticks come: the commit index never falls, and once it is at most the index of
+-- the last entry, it stays so. `cl r s` says both of `s` after `r`. The last theorems say it of `step` and `tick`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, max, min, not, true,
+    ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌≡◌, ◌≤◌, ⊤, ◌∷◌, ◌++◌, ◌⊎◌, inl, inr, drop
+from native.List use get_or, elements, lengths
+from std.Path use refl, ap, sym, ◌∙◌
+from Rattle.log.specs use Log, Entry, most, sadd, term, last_index, match_term, maybe_commit, commit_to, append,
+    maybe_append, find_conflict, numbered, keep_from, appended, at, applied_to, entries, blank, commit_info,
+    is_up_to_date
+from Rattle.log.types use Error
+from Rattle.tracker.specs use Progress, Tracker, position, progress_is_paused, progress_maybe_decr_to,
+    progress_maybe_update, progress_update_committed, reset_votes, record_vote, tally_votes, quorum_recently_active,
+    maximal_committed_index
+from Rattle.tracker.types use VoteResult, Won, Lost, Pending
+from Rattle.raft.types use MessageType, StateRole, MsgHup, MsgBeat, MsgPropose, MsgAppend, MsgAppendResponse,
+    MsgRequestVote, MsgRequestVoteResponse, MsgHeartbeat, MsgHeartbeatResponse, MsgCheckQuorum, MsgRequestPreVote,
+    MsgRequestPreVoteResponse, Follower, Candidate, Leader, PreCandidate
+from Rattle.raft.specs use Raft, Message, send, with_pr, maybe_send_append, send_append, send_aggressively,
+    send_append_aggressively, send_heartbeat, bcast_append_from, bcast_append, bcast_heartbeat_from, bcast_heartbeat,
+    committed_self, maybe_commit_raft, commit_apply, reset_one, reset_from, with_term, reset, become_follower,
+    become_candidate, become_pre_candidate, append_entry, replicate_self, become_leader, request_votes_from,
+    request_votes, won, poll_result, poll_as_candidate, campaign_election, poll_outcome, poll, campaign_pre, hup,
+    vote_granted, maybe_commit_by_vote, vote_rejected, can_vote, handle_vote, append_reply, handle_append_entries,
+    handle_heartbeat, after_update, after_reject, accept_at, handle_append_response_at, response_at,
+    handle_append_response, heartbeat_response_at, heartbeat_at, handle_heartbeat_response, check_quorum_active,
+    propose, leader_on, step_leader, candidate_on, step_candidate, follower_on, step_follower, by_role, body_on,
+    step_body, follow_higher, lower_term, step, tick_election, quorum_tick, beat_tick, tick_heartbeat, tick,
+    id_at, with_entries, voters, pr_at, empty_or_err, vote_request, by_state, probe_if, next_probe,
+    heartbeat_progress, new_message, reset_randomized_election_timeout, is_follower, is_won, is_pre_candidate,
+    is_leader, vote_resp_msg_type, stamp, from_leader, unsent
+from Rattle.raft.specs.Lemmas.Commits use bool-split, committed_self-log, find_conflict-index
+
+-- ---- Parts that leave the log as it is
+
+pub with_entries-log : (r : Raft) (k : ℕ) (a : Result ℕ Error) (b : Result (List Entry) Error) →
+  (with_entries r k a b).0.raft_log ≡ r.raft_log
+with_entries-log r k (Ok t) (Ok es) = grind
+with_entries-log r k (Ok t) (Err e) = refl
+with_entries-log r k (Err e) b = refl
+
+pub pick-log : (r : Raft) (c1 c2 : Bool) (x : Raft × Bool) → x.0.raft_log ≡ r.raft_log →
+  (cond c1 (r, false) (cond c2 (r, false) x)).0.raft_log ≡ r.raft_log
+pick-log r true c2 x h = refl
+pick-log r false true x h = refl
+pick-log r false false x h = h
+
+pub cond-log : (r : Raft) (c : Bool) (a b : Raft) → a.raft_log ≡ r.raft_log → b.raft_log ≡ r.raft_log →
+  (cond c a b).raft_log ≡ r.raft_log
+cond-log r true a b x y = x
+cond-log r false a b x y = y
+
+pub maybe_send_append-log : (r : Raft) (k : ℕ) (b : Bool) → (maybe_send_append r k b).0.raft_log ≡ r.raft_log
+maybe_send_append-log r k b =
+  pick-log r (leb (voters r) k || progress_is_paused (pr_at r k))
+    (not b && empty_or_err (entries r.raft_log (pr_at r k).next_idx))
+    (with_entries r k (term r.raft_log ((pr_at r k).next_idx - 1)) (entries r.raft_log (pr_at r k).next_idx))
+    (with_entries-log r k (term r.raft_log ((pr_at r k).next_idx - 1)) (entries r.raft_log (pr_at r k).next_idx))
+
+pub send_append-log : (r : Raft) (k : ℕ) → (send_append r k).raft_log ≡ r.raft_log
+send_append-log r k = maybe_send_append-log r k true
+
+pub send_aggressively-log : (r : Raft) (k f : ℕ) → (send_aggressively r k f).raft_log ≡ r.raft_log
+send_aggressively-log r k zero = refl
+send_aggressively-log r k (suc f) =
+  let s : Raft = (maybe_send_append r k false).0 in
+  cond-log r (maybe_send_append r k false).1 (send_aggressively s k f) s
+    (send_aggressively-log s k f ∙ maybe_send_append-log r k false) (maybe_send_append-log r k false)
+
+pub send_heartbeat-log : (r : Raft) (k : ℕ) → (send_heartbeat r k).raft_log ≡ r.raft_log
+send_heartbeat-log r k = grind
+
+pub bcast_append_from-log : (r : Raft) (k f : ℕ) → (bcast_append_from r k f).raft_log ≡ r.raft_log
+bcast_append_from-log r k zero = refl
+bcast_append_from-log r k (suc f) =
+  let s : Raft = cond (eqb (id_at r k) r.id) r (send_append r k) in
+  bcast_append_from-log s (k + 1) f ∙ cond-log r (eqb (id_at r k) r.id) r (send_append r k) refl (send_append-log r k)
+
+pub bcast_append-log : (r : Raft) → (bcast_append r).raft_log ≡ r.raft_log
+bcast_append-log r = bcast_append_from-log r 0 (voters r)
+
+pub bcast_heartbeat_from-log : (r : Raft) (k f : ℕ) → (bcast_heartbeat_from r k f).raft_log ≡ r.raft_log
+bcast_heartbeat_from-log r k zero = refl
+bcast_heartbeat_from-log r k (suc f) =
+  let s : Raft = cond (eqb (id_at r k) r.id) r (send_heartbeat r k) in
+  bcast_heartbeat_from-log s (k + 1) f ∙ cond-log r (eqb (id_at r k) r.id) r (send_heartbeat r k) refl (send_heartbeat-log r k)
+
+pub bcast_heartbeat-log : (r : Raft) → (bcast_heartbeat r).raft_log ≡ r.raft_log
+bcast_heartbeat-log r = bcast_heartbeat_from-log r 0 (voters r)
+
+pub reset_one-log : (r : Raft) (k : ℕ) → (reset_one r k).raft_log ≡ r.raft_log
+reset_one-log r k = grind
+
+pub reset_from-log : (r : Raft) (k f : ℕ) → (reset_from r k f).raft_log ≡ r.raft_log
+reset_from-log r k zero = refl
+reset_from-log r k (suc f) = reset_from-log (reset_one r k) (k + 1) f ∙ reset_one-log r k
+
+pub reset-log : (r : Raft) (t : ℕ) → (reset r t).raft_log ≡ r.raft_log
+reset-log r t =
+  let r1 : Raft = reset_randomized_election_timeout (with_term r t) in
+  let r2 : Raft = record r1 { leader_id = 0; election_elapsed = 0; heartbeat_elapsed = 0; prs = reset_votes r1.prs } in
+  let a : r2.raft_log ≡ r.raft_log = grind in
+  reset_from-log r2 0 (voters r2) ∙ a
+
+pub become_follower-log : (r : Raft) (t l : ℕ) → (become_follower r t l).raft_log ≡ r.raft_log
+become_follower-log r t l = reset-log r t
+
+pub become_candidate-log : (r : Raft) → (become_candidate r).raft_log ≡ r.raft_log
+become_candidate-log r = grind (reset-log r (sadd r.term 1))
+
+pub become_pre_candidate-log : (r : Raft) → (become_pre_candidate r).raft_log ≡ r.raft_log
+become_pre_candidate-log r = grind
+
+pub request_votes_from-log : (r : Raft) (t : MessageType) (term k f : ℕ) →
+  (request_votes_from r t term k f).raft_log ≡ r.raft_log
+request_votes_from-log r t term k zero = refl
+request_votes_from-log r t term k (suc f) =
+  let s : Raft = cond (eqb (id_at r k) r.id) r (send r (vote_request r t term (id_at r k))) in
+  request_votes_from-log s t term (k + 1) f
+  ∙ cond-log r (eqb (id_at r k) r.id) r (send r (vote_request r t term (id_at r k))) refl refl
+
+pub request_votes-log : (r : Raft) (t : MessageType) (term : ℕ) → (request_votes r t term).raft_log ≡ r.raft_log
+request_votes-log r t term = request_votes_from-log r t term 0 (voters r)
+
+pub replicate_self-log : (r : Raft) (at : Option ℕ) → (replicate_self r at).raft_log ≡ r.raft_log
+replicate_self-log r None = refl
+replicate_self-log r (Some k) = grind
+
+pub after_reject-log : (r : Raft) (k : ℕ) (m : Message) (h : ℕ) → (after_reject r k m h).raft_log ≡ r.raft_log
+after_reject-log r k m h =
+  let d : Progress × Bool = progress_maybe_decr_to (pr_at r k) m.index h in
+  let r1 : Raft = with_pr r k (probe_if d.0) in
+  cond-log r (leb (voters r) k) r (cond d.1 (send_append r1 k) r) refl
+    (cond-log r d.1 (send_append r1 k) r (send_append-log r1 k) refl)
+
+pub heartbeat_response_at-log : (r : Raft) (k : ℕ) (m : Message) → (heartbeat_response_at r k m).raft_log ≡ r.raft_log
+heartbeat_response_at-log r k m =
+  let r1 : Raft = with_pr r k (heartbeat_progress (pr_at r k) m.commit) in
+  cond-log r (leb (voters r) k) r (cond (ltb (pr_at r1 k).matched (last_index r1.raft_log)) (send_append r1 k) r1) refl
+    (cond-log r (ltb (pr_at r1 k).matched (last_index r1.raft_log)) (send_append r1 k) r1 (send_append-log r1 k) refl)
+
+pub heartbeat_at-log : (r : Raft) (m : Message) (at : Option ℕ) → (heartbeat_at r m at).raft_log ≡ r.raft_log
+heartbeat_at-log r m None = refl
+heartbeat_at-log r m (Some k) =
+  cond-log r (leb (voters r) k) r (heartbeat_response_at r k m) refl (heartbeat_response_at-log r k m)
+
+pub handle_heartbeat_response-log : (r : Raft) (m : Message) → (handle_heartbeat_response r m).raft_log ≡ r.raft_log
+handle_heartbeat_response-log r m = heartbeat_at-log r m (position r.prs m.from)
+
+pub lower_term-log : (r : Raft) (m : Message) → (lower_term r m).raft_log ≡ r.raft_log
+lower_term-log r m = grind
+
+pub follow_higher-log : (r : Raft) (m : Message) → (follow_higher r m).raft_log ≡ r.raft_log
+follow_higher-log r m = grind (become_follower-log r m.term (cond (from_leader m.msg_type) m.from 0))
+
+-- ---- The commit index
+
+-- `l2` may follow `l1`: the commit index does not fall, and if it was at most the last index, it still is.
+abbrev pub clg : Log → Log → Bool
+clg l1 l2 =
+  leb l1.committed l2.committed && (not (leb l1.committed (last_index l1)) || leb l2.committed (last_index l2))
+
+abbrev pub cl : Raft → Raft → Bool
+cl r s = clg r.raft_log s.raft_log
+
+pub clg-refl : (l : Log) → clg l l ≡ true
+clg-refl l = grind
+
+pub clg-trans : (a b c : Log) → clg a b ≡ true → clg b c ≡ true → clg a c ≡ true
+clg-trans a b c x y = grind
+
+pub cl-log : (r s : Raft) → s.raft_log ≡ r.raft_log → cl r s ≡ true
+cl-log r s e = grind (clg-refl r.raft_log)
+
+pub cl-refl : (r : Raft) → cl r r ≡ true
+cl-refl r = clg-refl r.raft_log
+
+pub cl-trans : (r s u : Raft) → cl r s ≡ true → cl s u ≡ true → cl r u ≡ true
+cl-trans r s u x y = clg-trans r.raft_log s.raft_log u.raft_log x y
+
+pub cond-cl : (r : Raft) (c : Bool) (a b : Raft) → cl r a ≡ true → cl r b ≡ true → cl r (cond c a b) ≡ true
+cond-cl r true a b x y = x
+cond-cl r false a b x y = y
+
+pub commit_to-clg : (l : Log) (to : ℕ) → clg l (commit_to l to) ≡ true
+commit_to-clg l to = grind
+
+pub maybe_commit-clg : (l : Log) (i t : ℕ) → clg l (maybe_commit l i t).0 ≡ true
+maybe_commit-clg l i t = grind (commit_to-clg l i, clg-refl l)
+
+pub applied_to-clg : (l : Log) (i : ℕ) → clg l (applied_to l i) ≡ true
+applied_to-clg l i = grind
+
+pub append-committed : (l : Log) (es : List Entry) → (append l es).committed ≡ l.committed
+append-committed l [] = refl
+append-committed l (e ∷ es) = grind
+
+pub append-clg : (l : Log) (es : List Entry) → (es ≡ []) ⊎ ((at es 0).index ≤ most) → clg l (append l es) ≡ true
+append-clg l [] h = clg-refl l
+append-clg l (e ∷ es) h = grind (elements, lengths)
+
+pub maybe_append-clg : (l : Log) (idx t committed : ℕ) (ents : List Entry) → idx ≤ most →
+  clg l (maybe_append l idx t committed ents).0 ≡ true
+maybe_append-clg l idx t committed ents b =
+  let c : ℕ = find_conflict l ents in
+  bool-split (ltb (last_index l) idx || not (numbered idx ents) || not (match_term l idx t))
+    (λ refused. grind (clg-refl l))
+    (λ taken.
+      let n : numbered idx ents ≡ true = grind in
+      let to : ℕ = min committed (sadd idx (length ents)) in
+      bool-split (eqb c 0)
+        (λ z. grind (commit_to-clg l to))
+        (λ nz.
+          let f = find_conflict-index l idx ents n b (grind) in
+          let d : List Entry = drop (c - sadd idx 1) ents in
+          let sd : sadd idx 1 ≡ idx + 1 = grind (f) in
+          let hd : (at d 0).index ≤ most = grind (f, sd) in
+          let l1 : Log = record (append l d) { persisted = min l.persisted (c - 1) } in
+          let a : clg l l1 ≡ true = grind (append-clg l d (inr hd)) in
+          let k : clg l (commit_to l1 to) ≡ true = clg-trans l l1 (commit_to l1 to) a (commit_to-clg l1 to) in
+          grind (k, clg-refl l)))
+
+pub maybe_commit_raft-cl : (r : Raft) → cl r (maybe_commit_raft r).0 ≡ true
+maybe_commit_raft-cl r =
+  let l : Log = (maybe_commit r.raft_log (maximal_committed_index r.prs) r.term).0 in
+  let r1 : Raft = record r { raft_log = l } in
+  let a : clg r.raft_log l ≡ true = maybe_commit-clg r.raft_log (maximal_committed_index r.prs) r.term in
+  grind (committed_self-log r1 (position r.prs r.id), cl-refl r, a)
+
+pub after_update-cl : (r : Raft) (k : ℕ) (m : Message) (b : Bool) → cl r (after_update r k m b) ≡ true
+after_update-cl r k m b =
+  let r1 : Raft = with_pr r k (by_state (pr_at r k).state (pr_at r k) m.index) in
+  let r2 : Raft × Bool = maybe_commit_raft r1 in
+  let r3 : Raft = cond r2.1 (bcast_append r2.0) (cond b (send_append r2.0 k) r2.0) in
+  let e2 : cl r r2.0 ≡ true = cl-trans r r1 r2.0 (cl-log r r1 refl) (maybe_commit_raft-cl r1) in
+  let e3 : cl r r3 ≡ true =
+    cond-cl r r2.1 (bcast_append r2.0) (cond b (send_append r2.0 k) r2.0)
+      (cl-trans r r2.0 (bcast_append r2.0) e2 (cl-log r2.0 (bcast_append r2.0) (bcast_append-log r2.0)))
+      (cond-cl r b (send_append r2.0 k) r2.0
+         (cl-trans r r2.0 (send_append r2.0 k) e2 (cl-log r2.0 (send_append r2.0 k) (send_append-log r2.0 k))) e2) in
+  cond-cl r (leb (voters r) k) r (send_append_aggressively r3 k) (cl-refl r)
+    (cl-trans r r3 (send_append_aggressively r3 k) e3
+       (cl-log r3 (send_append_aggressively r3 k) (send_aggressively-log r3 k 4)))
+
+pub accept_at-cl : (r : Raft) (k : ℕ) (m : Message) (p : Progress) → cl r (accept_at r k m p) ≡ true
+accept_at-cl r k m p =
+  let u : Progress × Bool = progress_maybe_update p m.index in
+  cond-cl r u.1 (after_update (with_pr r k u.0) k m (progress_is_paused p)) (with_pr r k u.0)
+    (cl-trans r (with_pr r k u.0) (after_update (with_pr r k u.0) k m (progress_is_paused p)) (cl-log r (with_pr r k u.0) refl)
+       (after_update-cl (with_pr r k u.0) k m (progress_is_paused p)))
+    (cl-log r (with_pr r k u.0) refl)
+
+pub handle_append_response_at-cl : (r : Raft) (k : ℕ) (m : Message) → cl r (handle_append_response_at r k m) ≡ true
+handle_append_response_at-cl r k m =
+  let p1 : Progress = progress_update_committed (record (pr_at r k) { recent_active = true }) m.commit in
+  cond-cl r (leb (voters r) k) r (cond m.reject (after_reject (with_pr r k p1) k m (next_probe r m)) (accept_at r k m p1))
+    (cl-refl r)
+    (cond-cl r m.reject (after_reject (with_pr r k p1) k m (next_probe r m)) (accept_at r k m p1)
+       (cl-log r (after_reject (with_pr r k p1) k m (next_probe r m)) (after_reject-log (with_pr r k p1) k m (next_probe r m)))
+       (accept_at-cl r k m p1))
+
+pub response_at-cl : (r : Raft) (m : Message) (at : Option ℕ) → cl r (response_at r m at) ≡ true
+response_at-cl r m None = cl-refl r
+response_at-cl r m (Some k) =
+  cond-cl r (leb (voters r) k) r (handle_append_response_at r k m) (cl-refl r) (handle_append_response_at-cl r k m)
+
+pub handle_append_response-cl : (r : Raft) (m : Message) → cl r (handle_append_response r m) ≡ true
+handle_append_response-cl r m = response_at-cl r m (position r.prs m.from)
+
+pub append_entry-cl : (r : Raft) (es : List Entry) → cl r (append_entry r es) ≡ true
+append_entry-cl r [] = grind (clg-refl r.raft_log)
+append_entry-cl r (e ∷ es) =
+  append-clg r.raft_log (stamp r.term (sadd (last_index r.raft_log) 1) (e ∷ es)) (inr (grind))
+
+pub propose-cl : (r : Raft) (m : Message) → cl r (propose r m).0 ≡ true
+propose-cl r m =
+  grind (cl-refl r, cl-trans r (append_entry r m.entries) (bcast_append (append_entry r m.entries))
+    (append_entry-cl r m.entries) (cl-log (append_entry r m.entries) (bcast_append (append_entry r m.entries))
+      (bcast_append-log (append_entry r m.entries))))
+
+pub become_leader-cl : (r : Raft) → cl r (become_leader r) ≡ true
+become_leader-cl r =
+  let r1 : Raft = record (reset r r.term) { leader_id = r.id; state = Leader } in
+  let r2 : Raft = replicate_self r1 (position r1.prs r1.id) in
+  let a : cl r r2 ≡ true = cl-log r r2 (replicate_self-log r1 (position r1.prs r1.id) ∙ reset-log r r.term) in
+  cond-cl r (is_follower r.state) r (append_entry r2 [ blank ]) (cl-refl r)
+    (cl-trans r r2 (append_entry r2 [ blank ]) a (append_entry-cl r2 [ blank ]))
+
+pub won-cl : (r : Raft) → cl r (won r) ≡ true
+won-cl r = cl-trans r (become_leader r) (bcast_append (become_leader r)) (become_leader-cl r)
+  (cl-log (become_leader r) (bcast_append (become_leader r)) (bcast_append-log (become_leader r)))
+
+pub poll_result-cl : (r : Raft) (v : VoteResult) → cl r (poll_result r v) ≡ true
+poll_result-cl r Won = won-cl r
+poll_result-cl r Lost = cl-log r (become_follower r r.term 0) (become_follower-log r r.term 0)
+poll_result-cl r Pending = cl-refl r
+
+pub poll_as_candidate-cl : (r : Raft) (from : ℕ) (v : Bool) → cl r (poll_as_candidate r from v).0 ≡ true
+poll_as_candidate-cl r from v =
+  let r1 : Raft = record r { prs = record_vote r.prs from v } in
+  cl-trans r r1 (poll_result r1 (tally_votes r1.prs)) (cl-log r r1 refl) (poll_result-cl r1 (tally_votes r1.prs))
+
+pub campaign_election-cl : (r : Raft) → cl r (campaign_election r) ≡ true
+campaign_election-cl r =
+  let r1 : Raft = become_candidate r in
+  let pac : Raft × VoteResult = poll_as_candidate r1 r1.id true in
+  let a : cl r r1 ≡ true = cl-log r r1 (become_candidate-log r) in
+  let b : cl r pac.0 ≡ true = cl-trans r r1 pac.0 a (poll_as_candidate-cl r1 r1.id true) in
+  let x : cl r (cond (is_won pac.1) pac.0 (request_votes pac.0 MsgRequestVote r1.term)) ≡ true =
+    cond-cl r (is_won pac.1) pac.0 (request_votes pac.0 MsgRequestVote r1.term) b
+      (cl-trans r pac.0 (request_votes pac.0 MsgRequestVote r1.term) b
+         (cl-log pac.0 (request_votes pac.0 MsgRequestVote r1.term) (request_votes-log pac.0 MsgRequestVote r1.term))) in
+  cond-cl r (eqb r.term most) r (cond (is_won pac.1) pac.0 (request_votes pac.0 MsgRequestVote r1.term)) (cl-refl r) x
+
+pub poll_outcome-cl : (r : Raft) (v : VoteResult) → cl r (poll_outcome r v) ≡ true
+poll_outcome-cl r Won = cond-cl r (is_pre_candidate r.state) (campaign_election r) (won r) (campaign_election-cl r) (won-cl r)
+poll_outcome-cl r Lost = cl-log r (become_follower r r.term 0) (become_follower-log r r.term 0)
+poll_outcome-cl r Pending = cl-refl r
+
+pub poll-cl : (r : Raft) (from : ℕ) (v : Bool) → cl r (poll r from v).0 ≡ true
+poll-cl r from v =
+  let r1 : Raft = record r { prs = record_vote r.prs from v } in
+  cl-trans r r1 (poll_outcome r1 (tally_votes r1.prs)) (cl-log r r1 refl) (poll_outcome-cl r1 (tally_votes r1.prs))
+
+pub campaign_pre-cl : (r : Raft) → cl r (campaign_pre r) ≡ true
+campaign_pre-cl r =
+  let r1 : Raft = become_pre_candidate r in
+  let p : Raft = (poll r1 r1.id true).0 in
+  let b : cl r p ≡ true = cl-trans r r1 p (cl-log r r1 (become_pre_candidate-log r)) (poll-cl r1 r1.id true) in
+  cond-cl r (is_won (poll r1 r1.id true).1) p (request_votes p MsgRequestPreVote (sadd r1.term 1)) b
+    (cl-trans r p (request_votes p MsgRequestPreVote (sadd r1.term 1)) b
+       (cl-log p (request_votes p MsgRequestPreVote (sadd r1.term 1)) (request_votes-log p MsgRequestPreVote (sadd r1.term 1))))
+
+pub hup-cl : (r : Raft) → cl r (hup r) ≡ true
+hup-cl r =
+  cond-cl r (is_leader r.state || eqb r.term most) r (cond r.pre_vote (campaign_pre r) (campaign_election r)) (cl-refl r)
+    (cond-cl r r.pre_vote (campaign_pre r) (campaign_election r) (campaign_pre-cl r) (campaign_election-cl r))
+
+pub maybe_commit_by_vote-cl : (r : Raft) (m : Message) → cl r (maybe_commit_by_vote r m) ≡ true
+maybe_commit_by_vote-cl r m = grind (cl-refl r, maybe_commit-clg r.raft_log m.commit m.commit_term)
+
+pub handle_vote-cl : (r : Raft) (m : Message) → cl r (handle_vote r m) ≡ true
+handle_vote-cl r m =
+  let s : Raft = send r (record (new_message m.from (vote_resp_msg_type m.msg_type)) {
+       reject = true; term = r.term; commit = (commit_info r.raft_log).0; commit_term = (commit_info r.raft_log).1 }) in
+  let rej : cl r (vote_rejected r m) ≡ true = cl-trans r s (maybe_commit_by_vote s m) (cl-log r s refl) (maybe_commit_by_vote-cl s m) in
+  let gr : cl r (vote_granted r m) ≡ true = cl-log r (vote_granted r m) (grind) in
+  cond-cl r (can_vote r m && is_up_to_date r.raft_log m.index m.log_term) (vote_granted r m) (vote_rejected r m) gr rej
+
+pub check_quorum_active-cl : (r : Raft) → cl r (check_quorum_active r) ≡ true
+check_quorum_active-cl r =
+  let q : Tracker × Bool = quorum_recently_active r.prs r.id in
+  let r1 : Raft = record r { prs = q.0 } in
+  cond-cl r q.1 r1 (become_follower r1 r.term 0) (cl-log r r1 refl) (cl-log r (become_follower r1 r.term 0) (become_follower-log r1 r.term 0))
+
+pub append_reply-cl : (r : Raft) (m : Message) (x : Log × Option (ℕ × ℕ)) → clg r.raft_log x.0 ≡ true →
+  cl r (append_reply r m x) ≡ true
+append_reply-cl r m (l, Some p) h = h
+append_reply-cl r m (l, None) h = h
+
+pub handle_append_entries-cl : (r : Raft) (m : Message) → m.index ≤ most → cl r (handle_append_entries r m) ≡ true
+handle_append_entries-cl r m b =
+  cond-cl r (ltb m.index r.raft_log.committed)
+    (send r (record (new_message m.from MsgAppendResponse) {
+       index = r.raft_log.committed; commit = r.raft_log.committed }))
+    (append_reply r m (maybe_append r.raft_log m.index m.log_term m.commit m.entries))
+    (cl-log r (send r (record (new_message m.from MsgAppendResponse) {
+       index = r.raft_log.committed; commit = r.raft_log.committed })) refl)
+    (append_reply-cl r m (maybe_append r.raft_log m.index m.log_term m.commit m.entries)
+       (maybe_append-clg r.raft_log m.index m.log_term m.commit m.entries b))
+
+pub handle_heartbeat-cl : (r : Raft) (m : Message) → cl r (handle_heartbeat r m) ≡ true
+handle_heartbeat-cl r m = commit_to-clg r.raft_log m.commit
+
+pub leader_on-cl : (t : MessageType) (r : Raft) (m : Message) → cl r (leader_on t r m).0 ≡ true
+leader_on-cl MsgBeat r m = cl-log r (bcast_heartbeat r) (bcast_heartbeat-log r)
+leader_on-cl MsgCheckQuorum r m = check_quorum_active-cl r
+leader_on-cl MsgPropose r m = propose-cl r m
+leader_on-cl MsgAppendResponse r m = handle_append_response-cl r m
+leader_on-cl MsgHeartbeatResponse r m = cl-log r (handle_heartbeat_response r m) (handle_heartbeat_response-log r m)
+leader_on-cl MsgHup r m = cl-refl r
+leader_on-cl MsgAppend r m = cl-refl r
+leader_on-cl MsgRequestVote r m = cl-refl r
+leader_on-cl MsgRequestVoteResponse r m = cl-refl r
+leader_on-cl MsgHeartbeat r m = cl-refl r
+leader_on-cl MsgRequestPreVote r m = cl-refl r
+leader_on-cl MsgRequestPreVoteResponse r m = cl-refl r
+
+pub candidate_on-cl : (t : MessageType) (r : Raft) (m : Message) → m.index ≤ most → cl r (candidate_on t r m).0 ≡ true
+candidate_on-cl MsgPropose r m b = cl-refl r
+candidate_on-cl MsgAppend r m b =
+  cl-trans r (become_follower r m.term m.from) (handle_append_entries (become_follower r m.term m.from) m)
+    (cl-log r (become_follower r m.term m.from) (become_follower-log r m.term m.from))
+    (handle_append_entries-cl (become_follower r m.term m.from) m b)
+candidate_on-cl MsgHeartbeat r m b =
+  cl-trans r (become_follower r m.term m.from) (handle_heartbeat (become_follower r m.term m.from) m)
+    (cl-log r (become_follower r m.term m.from) (become_follower-log r m.term m.from))
+    (handle_heartbeat-cl (become_follower r m.term m.from) m)
+candidate_on-cl MsgRequestPreVoteResponse r m b =
+  let p : Raft = (poll r m.from (not m.reject)).0 in
+  cond-cl r (is_pre_candidate r.state) (maybe_commit_by_vote p m) r
+    (cl-trans r p (maybe_commit_by_vote p m) (poll-cl r m.from (not m.reject)) (maybe_commit_by_vote-cl p m)) (cl-refl r)
+candidate_on-cl MsgRequestVoteResponse r m b =
+  let p : Raft = (poll r m.from (not m.reject)).0 in
+  cond-cl r (is_pre_candidate r.state) r (maybe_commit_by_vote p m) (cl-refl r)
+    (cl-trans r p (maybe_commit_by_vote p m) (poll-cl r m.from (not m.reject)) (maybe_commit_by_vote-cl p m))
+candidate_on-cl MsgHup r m b = cl-refl r
+candidate_on-cl MsgBeat r m b = cl-refl r
+candidate_on-cl MsgAppendResponse r m b = cl-refl r
+candidate_on-cl MsgRequestVote r m b = cl-refl r
+candidate_on-cl MsgHeartbeatResponse r m b = cl-refl r
+candidate_on-cl MsgCheckQuorum r m b = cl-refl r
+candidate_on-cl MsgRequestPreVote r m b = cl-refl r
+
+pub follower_on-cl : (t : MessageType) (r : Raft) (m : Message) → m.index ≤ most → cl r (follower_on t r m).0 ≡ true
+follower_on-cl MsgPropose r m b = grind (cl-refl r)
+follower_on-cl MsgAppend r m b =
+  let r1 : Raft = record r { election_elapsed = 0; leader_id = m.from } in
+  cl-trans r r1 (handle_append_entries r1 m) (cl-log r r1 refl) (handle_append_entries-cl r1 m b)
+follower_on-cl MsgHeartbeat r m b =
+  let r1 : Raft = record r { election_elapsed = 0; leader_id = m.from } in
+  cl-trans r r1 (handle_heartbeat r1 m) (cl-log r r1 refl) (handle_heartbeat-cl r1 m)
+follower_on-cl MsgHup r m b = cl-refl r
+follower_on-cl MsgBeat r m b = cl-refl r
+follower_on-cl MsgAppendResponse r m b = cl-refl r
+follower_on-cl MsgRequestVote r m b = cl-refl r
+follower_on-cl MsgRequestVoteResponse r m b = cl-refl r
+follower_on-cl MsgHeartbeatResponse r m b = cl-refl r
+follower_on-cl MsgCheckQuorum r m b = cl-refl r
+follower_on-cl MsgRequestPreVote r m b = cl-refl r
+follower_on-cl MsgRequestPreVoteResponse r m b = cl-refl r
+
+pub by_role-cl : (s : StateRole) (r : Raft) (m : Message) → m.index ≤ most → cl r (by_role s r m).0 ≡ true
+by_role-cl Leader r m b = leader_on-cl m.msg_type r m
+by_role-cl Follower r m b = follower_on-cl m.msg_type r m b
+by_role-cl Candidate r m b = candidate_on-cl m.msg_type r m b
+by_role-cl PreCandidate r m b = candidate_on-cl m.msg_type r m b
+
+pub body_on-cl : (t : MessageType) (r : Raft) (m : Message) → m.index ≤ most → cl r (body_on t r m).0 ≡ true
+body_on-cl MsgHup r m b = hup-cl r
+body_on-cl MsgRequestVote r m b = handle_vote-cl r m
+body_on-cl MsgRequestPreVote r m b = handle_vote-cl r m
+body_on-cl MsgBeat r m b = by_role-cl r.state r m b
+body_on-cl MsgPropose r m b = by_role-cl r.state r m b
+body_on-cl MsgAppend r m b = by_role-cl r.state r m b
+body_on-cl MsgAppendResponse r m b = by_role-cl r.state r m b
+body_on-cl MsgRequestVoteResponse r m b = by_role-cl r.state r m b
+body_on-cl MsgHeartbeat r m b = by_role-cl r.state r m b
+body_on-cl MsgHeartbeatResponse r m b = by_role-cl r.state r m b
+body_on-cl MsgCheckQuorum r m b = by_role-cl r.state r m b
+body_on-cl MsgRequestPreVoteResponse r m b = by_role-cl r.state r m b
+
+pub step_body-cl : (r : Raft) (m : Message) → m.index ≤ most → cl r (step_body r m).0 ≡ true
+step_body-cl r m b = body_on-cl m.msg_type r m b
+
+-- The commit index never falls, and once at most the last index, it stays so.
+pub step-cl : (r : Raft) (m : Message) → m.index ≤ most → cl r (step r m).0 ≡ true
+step-cl r m b =
+  bool-split (unsent m) (λ u. grind (cl-refl r)) (λ u.
+  bool-split (eqb m.term 0) (λ z. grind (step_body-cl r m b)) (λ nz.
+  bool-split (ltb r.term m.term)
+    (λ hi.
+      let s : Raft = follow_higher r m in
+      grind (cl-refl r, cl-trans r s (step_body s m).0 (cl-log r s (follow_higher-log r m)) (step_body-cl s m b)))
+    (λ nhi.
+      bool-split (ltb m.term r.term)
+        (λ lo. grind (cl-log r (lower_term r m) (lower_term-log r m)))
+        (λ eq. grind (step_body-cl r m b)))))
+
+pub tick_election-cl : (r : Raft) → cl r (tick_election r).0 ≡ true
+tick_election-cl r =
+  let r2 : Raft = record r { election_elapsed = 0 } in
+  let m : Message = record (new_message 0 MsgHup) { from = r.id } in
+  grind (cl-refl r, cl-trans r r2 (step r2 m).0 (cl-log r r2 refl) (step-cl r2 m (grind)))
+
+pub quorum_tick-cl : (r : Raft) → cl r (quorum_tick r).0 ≡ true
+quorum_tick-cl r =
+  let r1 : Raft = record r { election_elapsed = 0 } in
+  let m : Message = record (new_message 0 MsgCheckQuorum) { from = r.id } in
+  grind (cl-refl r, cl-log r r1 refl, cl-trans r r1 (step r1 m).0 (cl-log r r1 refl) (step-cl r1 m (grind)))
+
+pub beat_tick-cl : (r : Raft) → cl r (beat_tick r).0 ≡ true
+beat_tick-cl r =
+  let r1 : Raft = record r { heartbeat_elapsed = 0 } in
+  let m : Message = record (new_message 0 MsgBeat) { from = r.id } in
+  grind (cl-refl r, cl-trans r r1 (step r1 m).0 (cl-log r r1 refl) (step-cl r1 m (grind)))
+
+pub tick-cl : (r : Raft) → cl r (tick r).0 ≡ true
+tick-cl r =
+  let r1 : Raft = record r { heartbeat_elapsed = sadd r.heartbeat_elapsed 1; election_elapsed = sadd r.election_elapsed 1 } in
+  let q : Raft = (quorum_tick r1).0 in
+  let b : cl r q ≡ true = cl-trans r r1 q (cl-log r r1 refl) (quorum_tick-cl r1) in
+  let c : cl r (beat_tick q).0 ≡ true = cl-trans r q (beat_tick q).0 b (beat_tick-cl q) in
+  grind (tick_election-cl r, c)

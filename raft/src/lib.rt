@@ -1,0 +1,1956 @@
+// Copyright 2026 The raft-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The consensus core of one node of raft 0.7.0: `Raft`, which answers ticks, messages and proposals, and
+//! `RawNode`, which hands out what to store, send and apply as a `Ready`. Elections with pre-vote and check quorum,
+//! appends and heartbeats with their answers, and commits are here; snapshots, configuration changes, read index and
+//! leader transfer are not. Each function's contract is the definition of the same name in `raft/specs/Lib.antt`.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+use log::{Entry, Error, HardState, MemStorage, RaftLog, copy_entry, extend_entries};
+use tracker::{Progress, ProgressState, ProgressTracker, VoteResult};
+
+// ---- Messages
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum MessageType {
+    MsgHup,
+    MsgBeat,
+    MsgPropose,
+    MsgAppend,
+    MsgAppendResponse,
+    MsgRequestVote,
+    MsgRequestVoteResponse,
+    MsgHeartbeat,
+    MsgHeartbeatResponse,
+    MsgCheckQuorum,
+    MsgRequestPreVote,
+    MsgRequestPreVoteResponse,
+}
+
+/// A message between nodes, as `eraftpb::Message` with the fields that this port uses.
+#[derive(Debug, Drop)]
+pub struct Message {
+    pub msg_type: MessageType,
+    pub to: u64,
+    pub from: u64,
+    pub term: u64,
+    pub log_term: u64,
+    pub index: u64,
+    pub entries: Vec<Entry>,
+    pub commit: u64,
+    pub commit_term: u64,
+    pub reject: bool,
+    pub reject_hint: u64,
+}
+
+impl Model for Message {
+    ghost Value = { specs.Message };
+    ghost Message = {
+        λ msg_type to from term log_term index entries commit commit_term reject reject_hint.
+          record { msg_type = msg_type; to = to; from = from; term = term; log_term = log_term; index = index;
+                   entries = entries; commit = commit; commit_term = commit_term; reject = reject;
+                   reject_hint = reject_hint }
+    };
+}
+
+/// A message of type `t` to `to`, with every other field 0.
+#[total]
+pub fn new_message(to: u64, t: MessageType) -> Message
+    ensures { result ≡ specs.new_message to t }
+{
+    Message {
+        msg_type: t,
+        to,
+        from: 0,
+        term: 0,
+        log_term: 0,
+        index: 0,
+        entries: Vec::new(),
+        commit: 0,
+        commit_term: 0,
+        reject: false,
+        reject_hint: 0,
+    }
+}
+
+/// A copy of a message.
+#[total]
+pub fn copy_message(m: &Message) -> Message
+    ensures { result ≡ m.now }
+{
+    let mut entries = Vec::new();
+    extend_entries(&mut entries, &m.entries);
+    Message {
+        msg_type: m.msg_type,
+        to: m.to,
+        from: m.from,
+        term: m.term,
+        log_term: m.log_term,
+        index: m.index,
+        entries,
+        commit: m.commit,
+        commit_term: m.commit_term,
+        reject: m.reject,
+        reject_hint: m.reject_hint,
+    }
+}
+
+#[total]
+fn is_vote(t: MessageType) -> bool
+    ensures { result ≡ specs.is_vote t }
+{
+    match t {
+        MessageType::MsgRequestVote => true,
+        MessageType::MsgRequestPreVote => true,
+        MessageType::MsgRequestVoteResponse => true,
+        MessageType::MsgRequestPreVoteResponse => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_vote_request(t: MessageType) -> bool
+    ensures { result ≡ specs.is_vote_request t }
+{
+    match t {
+        MessageType::MsgRequestVote => true,
+        MessageType::MsgRequestPreVote => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_propose(t: MessageType) -> bool
+    ensures { result ≡ specs.is_propose t }
+{
+    match t {
+        MessageType::MsgPropose => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_pre_vote(t: MessageType) -> bool
+    ensures { result ≡ specs.is_pre_vote t }
+{
+    match t {
+        MessageType::MsgRequestPreVote => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_pre_vote_response(t: MessageType) -> bool
+    ensures { result ≡ specs.is_pre_vote_response t }
+{
+    match t {
+        MessageType::MsgRequestPreVoteResponse => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn from_leader(t: MessageType) -> bool
+    ensures { result ≡ specs.from_leader t }
+{
+    match t {
+        MessageType::MsgAppend => true,
+        MessageType::MsgHeartbeat => true,
+        _ => false,
+    }
+}
+
+/// Whether a message of type `t` is one that a node makes for itself.
+#[total]
+pub fn is_local_msg(t: MessageType) -> bool
+    ensures { result ≡ specs.is_local t }
+{
+    match t {
+        MessageType::MsgHup => true,
+        MessageType::MsgBeat => true,
+        MessageType::MsgCheckQuorum => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_response_msg(t: MessageType) -> bool
+    ensures { result ≡ specs.is_response t }
+{
+    match t {
+        MessageType::MsgAppendResponse => true,
+        MessageType::MsgRequestVoteResponse => true,
+        MessageType::MsgHeartbeatResponse => true,
+        MessageType::MsgRequestPreVoteResponse => true,
+        _ => false,
+    }
+}
+
+#[total]
+pub fn vote_resp_msg_type(t: MessageType) -> MessageType
+    ensures { result ≡ specs.vote_resp_msg_type t }
+{
+    match t {
+        MessageType::MsgRequestPreVote => MessageType::MsgRequestPreVoteResponse,
+        _ => MessageType::MsgRequestVoteResponse,
+    }
+}
+
+/// Whether `m` is a message between nodes without a term, which no node sends.
+#[total]
+fn unsent(m: &Message) -> bool
+    ensures { result ≡ specs.unsent m.now }
+{
+    m.term == 0 && !is_local_msg(m.msg_type) && !is_propose(m.msg_type) && !is_pre_vote_response(m.msg_type)
+}
+
+// ---- Roles
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum StateRole {
+    Follower,
+    Candidate,
+    Leader,
+    PreCandidate,
+}
+
+#[total]
+fn is_leader(s: StateRole) -> bool
+    ensures { result ≡ specs.is_leader s }
+{
+    match s {
+        StateRole::Leader => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_follower(s: StateRole) -> bool
+    ensures { result ≡ specs.is_follower s }
+{
+    match s {
+        StateRole::Follower => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn is_pre_candidate(s: StateRole) -> bool
+    ensures { result ≡ specs.is_pre_candidate s }
+{
+    match s {
+        StateRole::PreCandidate => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn role_num(s: StateRole) -> u64
+    ensures { result ≡ specs.role_num s }
+{
+    match s {
+        StateRole::Follower => 0,
+        StateRole::Candidate => 1,
+        StateRole::Leader => 2,
+        StateRole::PreCandidate => 3,
+    }
+}
+
+/// The leader and the role of a node, which it need not store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct SoftState {
+    pub leader_id: u64,
+    pub raft_state: StateRole,
+}
+
+impl Model for SoftState {
+    ghost Value = { specs.SoftState };
+    ghost SoftState = { λ leader_id raft_state. record { leader_id = leader_id; raft_state = raft_state } };
+}
+
+#[total]
+fn same_ss(a: SoftState, b: SoftState) -> bool
+    ensures { result ≡ specs.same_ss a b }
+{
+    a.leader_id == b.leader_id && role_num(a.raft_state) == role_num(b.raft_state)
+}
+
+#[total]
+fn same_hs(a: HardState, b: HardState) -> bool
+    ensures { result ≡ specs.same_hs a b }
+{
+    a.term == b.term && a.vote == b.vote && a.commit == b.commit
+}
+
+// ---- Config
+
+/// The settings of a node, as `raft::Config` with those that this port uses.
+#[derive(Clone, Copy, Debug, Drop)]
+pub struct Config {
+    pub id: u64,
+    pub election_tick: usize,
+    pub heartbeat_tick: usize,
+    pub applied: u64,
+    pub max_inflight_msgs: usize,
+    pub check_quorum: bool,
+    pub pre_vote: bool,
+    pub min_election_tick: usize,
+    pub max_election_tick: usize,
+}
+
+impl Model for Config {
+    ghost Value = { specs.Config };
+    ghost Config = {
+        λ id election_tick heartbeat_tick applied max_inflight_msgs check_quorum pre_vote min_election_tick
+          max_election_tick.
+          record { id = id; election_tick = election_tick; heartbeat_tick = heartbeat_tick; applied = applied;
+                   max_inflight_msgs = max_inflight_msgs; check_quorum = check_quorum; pre_vote = pre_vote;
+                   min_election_tick = min_election_tick; max_election_tick = max_election_tick }
+    };
+}
+
+impl Config {
+    /// The crate's defaults, for the node `id`.
+    #[total]
+    pub fn new(id: u64) -> Config
+        ensures { result ≡ specs.config_new id }
+    {
+        Config {
+            id,
+            election_tick: 20,
+            heartbeat_tick: 2,
+            applied: 0,
+            max_inflight_msgs: 256,
+            check_quorum: false,
+            pre_vote: false,
+            min_election_tick: 0,
+            max_election_tick: 0,
+        }
+    }
+
+    #[total]
+    pub fn min_election_tick(&self) -> usize
+        ensures { result ≡ specs.min_tick self.now }
+    {
+        if self.min_election_tick == 0 { self.election_tick } else { self.min_election_tick }
+    }
+
+    #[total]
+    pub fn max_election_tick(&self) -> usize
+        ensures { result ≡ specs.max_tick self.now }
+    {
+        if self.max_election_tick == 0 { self.election_tick.saturating_mul(2) } else { self.max_election_tick }
+    }
+
+    /// Ok if the settings make sense, else ConfigInvalid.
+    #[total]
+    pub fn validate(&self) -> Result<(), Error>
+        ensures { result ≡ specs.validate_result self.now }
+    {
+        let min = self.min_election_tick();
+        let max = self.max_election_tick();
+        if self.id == 0 || self.heartbeat_tick == 0 || self.election_tick <= self.heartbeat_tick
+            || min < self.election_tick || min >= max || self.max_inflight_msgs == 0
+        {
+            return Err(Error::ConfigInvalid);
+        }
+        Ok(())
+    }
+}
+
+#[total]
+fn contains(ids: &[u64], x: u64) -> bool
+    ensures { result ≡ specs.contains ids.now x }
+{
+    for y in ids {
+        if *y == x {
+            return true;
+        }
+    }
+    false
+}
+
+// ---- The node
+
+/// The consensus core of one node, as `raft::Raft` over a `MemStorage`.
+#[derive(Debug, Drop)]
+pub struct Raft {
+    pub term: u64,
+    pub vote: u64,
+    pub id: u64,
+    pub raft_log: RaftLog,
+    pub state: StateRole,
+    pub leader_id: u64,
+    pub election_elapsed: usize,
+    pub check_quorum: bool,
+    pub pre_vote: bool,
+    pub msgs: Vec<Message>,
+    promotable: bool,
+    heartbeat_elapsed: usize,
+    heartbeat_timeout: usize,
+    election_timeout: usize,
+    randomized_election_timeout: usize,
+    min_election_timeout: usize,
+    max_election_timeout: usize,
+    seed: u64,
+    prs: ProgressTracker,
+}
+
+impl Model for Raft {
+    ghost Value = { specs.Raft };
+    ghost Raft = {
+        λ term vote id raft_log state leader_id election_elapsed check_quorum pre_vote msgs promotable
+          heartbeat_elapsed heartbeat_timeout election_timeout randomized_election_timeout min_election_timeout
+          max_election_timeout seed prs.
+          record { term = term; vote = vote; id = id; raft_log = raft_log; state = state; promotable = promotable;
+                   leader_id = leader_id; election_elapsed = election_elapsed; heartbeat_elapsed = heartbeat_elapsed;
+                   check_quorum = check_quorum; pre_vote = pre_vote; heartbeat_timeout = heartbeat_timeout;
+                   election_timeout = election_timeout; randomized_election_timeout = randomized_election_timeout;
+                   min_election_timeout = min_election_timeout; max_election_timeout = max_election_timeout;
+                   seed = seed; prs = prs; msgs = msgs }
+    };
+}
+
+impl Raft {
+    // ---- Reading
+
+    #[total]
+    pub fn soft_state(&self) -> SoftState
+        ensures { result ≡ specs.soft_state self.now }
+    {
+        SoftState { leader_id: self.leader_id, raft_state: self.state }
+    }
+
+    #[total]
+    pub fn hard_state(&self) -> HardState
+        ensures { result ≡ specs.hard_state self.now }
+    {
+        HardState { term: self.term, vote: self.vote, commit: self.raft_log.committed }
+    }
+
+    #[total]
+    pub fn prs(&self) -> &ProgressTracker
+        ensures { result.now ≡ self.now.prs }
+    {
+        &self.prs
+    }
+
+    #[total]
+    pub fn store(&self) -> &MemStorage
+        ensures { result.now ≡ self.now.raft_log.store }
+    {
+        &self.raft_log.store
+    }
+
+    #[total]
+    pub fn mut_store(&mut self) -> &mut MemStorage
+        ensures { result.old ≡ self.old.raft_log.store }
+        ensures { self.new ≡ record self.old { raft_log = record self.old.raft_log { store = result.new } } }
+    {
+        &mut self.raft_log.store
+    }
+
+    #[total]
+    pub fn term(&self) -> u64
+        ensures { result ≡ self.now.term }
+    {
+        self.term
+    }
+
+    #[total]
+    pub fn vote(&self) -> u64
+        ensures { result ≡ self.now.vote }
+    {
+        self.vote
+    }
+
+    #[total]
+    pub fn state(&self) -> StateRole
+        ensures { result ≡ self.now.state }
+    {
+        self.state
+    }
+
+    #[total]
+    pub fn leader_id(&self) -> u64
+        ensures { result ≡ self.now.leader_id }
+    {
+        self.leader_id
+    }
+
+    #[total]
+    pub fn raft_log(&self) -> &RaftLog
+        ensures { result.now ≡ self.now.raft_log }
+    {
+        &self.raft_log
+    }
+
+    #[total]
+    pub fn randomized_election_timeout(&self) -> usize
+        ensures { result ≡ self.now.randomized_election_timeout }
+    {
+        self.randomized_election_timeout
+    }
+
+    // ---- Sending
+
+    #[total]
+    fn send(&mut self, mut m: Message)
+        ensures { self.new ≡ specs.send self.old m }
+    {
+        if m.from == 0 {
+            m.from = self.id;
+        }
+        if !is_vote(m.msg_type) {
+            m.term = if is_propose(m.msg_type) { 0 } else { self.term };
+        }
+        self.msgs.push(m);
+    }
+
+    #[total]
+    fn prepare_send_entries(&mut self, k: usize, term: u64, ents: Vec<Entry>) -> Message
+        requires { k < length self.old.prs.progress }
+        ensures { (self.new, result) ≡ specs.prepare_send_entries self.old k term ents }
+    {
+        let to = self.prs.progress[k].0;
+        let index = self.prs.progress[k].1.next_idx.saturating_sub(1);
+        let n = ents.len();
+        if n != 0 {
+            let last = ents[n - 1].index;
+            let mut p = self.prs.progress[k].1.copy();
+            p.update_state(last);
+            self.prs.progress[k] = (to, p);
+        }
+        let mut m = new_message(to, MessageType::MsgAppend);
+        m.index = index;
+        m.log_term = term;
+        m.entries = ents;
+        m.commit = self.raft_log.committed;
+        m
+    }
+
+    /// Sends the entries from the next that the voter at `k` needs, with `allow_empty` even if there are none, and
+    /// says whether it sent.
+    #[total]
+    fn maybe_send_append(&mut self, k: usize, allow_empty: bool) -> bool
+        ensures { (self.new, result) ≡ specs.maybe_send_append self.old k allow_empty }
+    {
+        if k >= self.prs.progress.len() || self.prs.progress[k].1.is_paused() {
+            return false;
+        }
+        let next = self.prs.progress[k].1.next_idx;
+        let ents = self.raft_log.entries(next);
+        let empty = match &ents {
+            Ok(es) => es.is_empty(),
+            Err(_) => true,
+        };
+        if !allow_empty && empty {
+            return false;
+        }
+        match self.raft_log.term(next.saturating_sub(1)) {
+            Ok(t) => match ents {
+                Ok(es) => {
+                    let m = self.prepare_send_entries(k, t, es);
+                    self.send(m);
+                    true
+                }
+                Err(_) => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    #[total]
+    fn send_append(&mut self, k: usize)
+        ensures { self.new ≡ specs.send_append self.old k }
+    {
+        self.maybe_send_append(k, true);
+    }
+
+    #[total]
+    fn send_append_aggressively(&mut self, k: usize)
+        ensures { self.new ≡ specs.send_append_aggressively self.old k }
+    {
+        let mut fuel: u64 = 4;
+        while fuel > 0 {
+            if !self.maybe_send_append(k, false) {
+                return;
+            }
+            fuel = fuel - 1;
+        }
+    }
+
+    #[total]
+    fn send_heartbeat(&mut self, k: usize)
+        ensures { self.new ≡ specs.send_heartbeat self.old k }
+    {
+        if k >= self.prs.progress.len() {
+            return;
+        }
+        let matched = self.prs.progress[k].1.matched;
+        let committed = self.raft_log.committed;
+        let mut m = new_message(self.prs.progress[k].0, MessageType::MsgHeartbeat);
+        m.commit = if matched < committed { matched } else { committed };
+        self.send(m);
+    }
+
+    /// Sends what each other voter needs.
+    #[total]
+    pub fn bcast_append(&mut self)
+        ensures { self.new ≡ specs.bcast_append self.old }
+    {
+        let n = self.prs.progress.len();
+        let mut k: usize = 0;
+        while k < n {
+            if self.prs.id_at(k) != self.id {
+                self.send_append(k);
+            }
+            k = k + 1;
+        }
+    }
+
+    /// Sends a heartbeat to each other voter.
+    #[total]
+    pub fn bcast_heartbeat(&mut self)
+        ensures { self.new ≡ specs.bcast_heartbeat self.old }
+    {
+        let n = self.prs.progress.len();
+        let mut k: usize = 0;
+        while k < n {
+            if self.prs.id_at(k) != self.id {
+                self.send_heartbeat(k);
+            }
+            k = k + 1;
+        }
+    }
+
+    // ---- Committing
+
+    #[total]
+    fn committed_self(&mut self, at: Option<usize>)
+        ensures { self.new ≡ specs.committed_self self.old at }
+    {
+        match at {
+            None => {}
+            Some(k) => {
+                if k >= self.prs.progress.len() {
+                    return;
+                }
+                let id = self.prs.progress[k].0;
+                let mut p = self.prs.progress[k].1.copy();
+                p.update_committed(self.raft_log.committed);
+                self.prs.progress[k] = (id, p);
+            }
+        }
+    }
+
+    /// Commits up to the index that a majority of voters have matched, if its entry is of this term, and says whether
+    /// it did.
+    #[total]
+    pub fn maybe_commit(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.maybe_commit_raft self.old }
+    {
+        let mci = self.prs.maximal_committed_index();
+        if self.raft_log.maybe_commit(mci, self.term) {
+            let at = self.prs.position(self.id);
+            self.committed_self(at);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[total]
+    pub fn commit_apply(&mut self, applied: u64)
+        ensures { self.new ≡ specs.commit_apply self.old applied }
+    {
+        self.raft_log.applied_to(applied);
+    }
+
+    // ---- Terms and roles
+
+    #[total]
+    fn reset_randomized_election_timeout(&mut self)
+        ensures { self.new ≡ specs.reset_randomized_election_timeout self.old }
+    {
+        let seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.seed = seed;
+        let lo = self.min_election_timeout;
+        let hi = self.max_election_timeout;
+        self.randomized_election_timeout = if hi <= lo { lo } else { lo + (seed / 8589934592) as usize % (hi - lo) };
+    }
+
+    #[total]
+    fn reset_one(&mut self, k: usize)
+        ensures { self.new ≡ specs.reset_one self.old k }
+    {
+        if k >= self.prs.progress.len() {
+            return;
+        }
+        let id = self.prs.progress[k].0;
+        let mut p = self.prs.progress[k].1.copy();
+        p.reset(self.raft_log.last_index().saturating_add(1));
+        if id == self.id {
+            p.matched = self.raft_log.persisted;
+            p.committed_index = self.raft_log.committed;
+        }
+        self.prs.progress[k] = (id, p);
+    }
+
+    /// Moves to `term`, forgetting the vote if the term changes, and starts each voter's progress afresh.
+    #[total]
+    pub fn reset(&mut self, term: u64)
+        ensures { self.new ≡ specs.reset self.old term }
+    {
+        if self.term != term {
+            self.term = term;
+            self.vote = 0;
+        }
+        self.reset_randomized_election_timeout();
+        self.leader_id = 0;
+        self.election_elapsed = 0;
+        self.heartbeat_elapsed = 0;
+        self.prs.reset_votes();
+        let n = self.prs.progress.len();
+        let mut k: usize = 0;
+        while k < n {
+            self.reset_one(k);
+            k = k + 1;
+        }
+    }
+
+    #[total]
+    pub fn become_follower(&mut self, term: u64, leader_id: u64)
+        ensures { self.new ≡ specs.become_follower self.old term leader_id }
+    {
+        self.reset(term);
+        self.leader_id = leader_id;
+        self.state = StateRole::Follower;
+    }
+
+    #[total]
+    pub fn become_candidate(&mut self)
+        ensures { self.new ≡ specs.become_candidate self.old }
+    {
+        if is_leader(self.state) {
+            return;
+        }
+        let id = self.id;
+        self.reset(self.term.saturating_add(1));
+        self.vote = id;
+        self.state = StateRole::Candidate;
+    }
+
+    #[total]
+    pub fn become_pre_candidate(&mut self)
+        ensures { self.new ≡ specs.become_pre_candidate self.old }
+    {
+        if is_leader(self.state) {
+            return;
+        }
+        self.state = StateRole::PreCandidate;
+        self.prs.reset_votes();
+        self.leader_id = 0;
+    }
+
+    /// Appends `es` to the log with this term, numbered after the last entry.
+    #[total]
+    pub fn append_entry(&mut self, es: &[Entry])
+        ensures { self.new ≡ specs.append_entry self.old es.now }
+    {
+        let mut stamped = Vec::new();
+        let mut next = self.raft_log.last_index().saturating_add(1);
+        for e in es {
+            let mut c = copy_entry(e);
+            c.term = self.term;
+            c.index = next;
+            stamped.push(c);
+            next = next.saturating_add(1);
+        }
+        self.raft_log.append(&stamped);
+    }
+
+    #[total]
+    fn replicate_self(&mut self, at: Option<usize>)
+        ensures { self.new ≡ specs.replicate_self self.old at }
+    {
+        match at {
+            None => {}
+            Some(k) => {
+                if k >= self.prs.progress.len() {
+                    return;
+                }
+                let id = self.prs.progress[k].0;
+                let mut p = self.prs.progress[k].1.copy();
+                p.become_replicate();
+                self.prs.progress[k] = (id, p);
+            }
+        }
+    }
+
+    #[total]
+    pub fn become_leader(&mut self)
+        ensures { self.new ≡ specs.become_leader self.old }
+    {
+        if is_follower(self.state) {
+            return;
+        }
+        let term = self.term;
+        let id = self.id;
+        self.reset(term);
+        self.leader_id = id;
+        self.state = StateRole::Leader;
+        let at = self.prs.position(self.id);
+        self.replicate_self(at);
+        let empty = [Entry { term: 0, index: 0, data: Vec::new(), context: Vec::new() }];
+        self.append_entry(&empty);
+    }
+
+    // ---- Elections
+
+    #[total]
+    fn vote_request(&self, t: MessageType, term: u64, to: u64) -> Message
+        ensures { result ≡ specs.vote_request self.now t term to }
+    {
+        let (commit, commit_term) = self.raft_log.commit_info();
+        let mut m = new_message(to, t);
+        m.term = term;
+        m.index = self.raft_log.last_index();
+        m.log_term = self.raft_log.last_term();
+        m.commit = commit;
+        m.commit_term = commit_term;
+        m
+    }
+
+    #[total]
+    fn request_votes(&mut self, t: MessageType, term: u64)
+        ensures { self.new ≡ specs.request_votes self.old t term }
+    {
+        let n = self.prs.progress.len();
+        let mut k: usize = 0;
+        while k < n {
+            let id = self.prs.id_at(k);
+            if id != self.id {
+                let m = self.vote_request(t, term, id);
+                self.send(m);
+            }
+            k = k + 1;
+        }
+    }
+
+    #[total]
+    fn won(&mut self)
+        ensures { self.new ≡ specs.won self.old }
+    {
+        self.become_leader();
+        self.bcast_append();
+    }
+
+    #[total]
+    fn poll_as_candidate(&mut self, from: u64, vote: bool) -> VoteResult
+        ensures { (self.new, result) ≡ specs.poll_as_candidate self.old from vote }
+    {
+        self.prs.record_vote(from, vote);
+        let res = self.prs.tally_votes();
+        match res {
+            VoteResult::Won => self.won(),
+            VoteResult::Lost => {
+                let term = self.term;
+                self.become_follower(term, 0);
+            }
+            VoteResult::Pending => {}
+        }
+        res
+    }
+
+    #[total]
+    fn campaign_election(&mut self)
+        ensures { self.new ≡ specs.campaign_election self.old }
+    {
+        if self.term == u64::MAX {
+            return;
+        }
+        self.become_candidate();
+        let id = self.id;
+        let term = self.term;
+        match self.poll_as_candidate(id, true) {
+            VoteResult::Won => {}
+            _ => self.request_votes(MessageType::MsgRequestVote, term),
+        }
+    }
+
+    /// Records the vote of `from` and acts on the result: a pre-candidate that wins campaigns for real.
+    #[total]
+    fn poll(&mut self, from: u64, vote: bool) -> VoteResult
+        ensures { (self.new, result) ≡ specs.poll self.old from vote }
+    {
+        self.prs.record_vote(from, vote);
+        let res = self.prs.tally_votes();
+        match res {
+            VoteResult::Won => {
+                if is_pre_candidate(self.state) {
+                    self.campaign_election();
+                } else {
+                    self.won();
+                }
+            }
+            VoteResult::Lost => {
+                let term = self.term;
+                self.become_follower(term, 0);
+            }
+            VoteResult::Pending => {}
+        }
+        res
+    }
+
+    #[total]
+    fn campaign_pre(&mut self)
+        ensures { self.new ≡ specs.campaign_pre self.old }
+    {
+        self.become_pre_candidate();
+        let id = self.id;
+        let term = self.term.saturating_add(1);
+        match self.poll(id, true) {
+            VoteResult::Won => {}
+            _ => self.request_votes(MessageType::MsgRequestPreVote, term),
+        }
+    }
+
+    #[total]
+    fn hup(&mut self)
+        ensures { self.new ≡ specs.hup self.old }
+    {
+        if is_leader(self.state) || self.term == u64::MAX {
+            return;
+        }
+        if self.pre_vote {
+            self.campaign_pre();
+        } else {
+            self.campaign_election();
+        }
+    }
+
+    #[total]
+    fn maybe_commit_by_vote(&mut self, m: &Message)
+        ensures { self.new ≡ specs.maybe_commit_by_vote self.old m.now }
+    {
+        if m.commit == 0 || m.commit_term == 0 || m.commit <= self.raft_log.committed || is_leader(self.state) {
+            return;
+        }
+        self.raft_log.maybe_commit(m.commit, m.commit_term);
+    }
+
+    #[total]
+    fn handle_vote(&mut self, m: &Message)
+        ensures { self.new ≡ specs.handle_vote self.old m.now }
+    {
+        let can_vote = self.vote == m.from || (self.vote == 0 && self.leader_id == 0)
+            || (is_pre_vote(m.msg_type) && self.term < m.term);
+        if can_vote && self.raft_log.is_up_to_date(m.index, m.log_term) {
+            let mut to_send = new_message(m.from, vote_resp_msg_type(m.msg_type));
+            to_send.term = m.term;
+            self.send(to_send);
+            if !is_pre_vote(m.msg_type) {
+                self.election_elapsed = 0;
+                self.vote = m.from;
+            }
+        } else {
+            let (commit, commit_term) = self.raft_log.commit_info();
+            let mut to_send = new_message(m.from, vote_resp_msg_type(m.msg_type));
+            to_send.reject = true;
+            to_send.term = self.term;
+            to_send.commit = commit;
+            to_send.commit_term = commit_term;
+            self.send(to_send);
+            self.maybe_commit_by_vote(m);
+        }
+    }
+
+    // ---- Followers
+
+    /// Takes the entries of an append message and answers it.
+    #[total]
+    pub fn handle_append_entries(&mut self, m: &Message)
+        ensures { self.new ≡ specs.handle_append_entries self.old m.now }
+    {
+        if m.index < self.raft_log.committed {
+            let mut to_send = new_message(m.from, MessageType::MsgAppendResponse);
+            to_send.index = self.raft_log.committed;
+            to_send.commit = self.raft_log.committed;
+            self.send(to_send);
+            return;
+        }
+        match self.raft_log.maybe_append(m.index, m.log_term, m.commit, &m.entries) {
+            Some((_, last)) => {
+                let mut to_send = new_message(m.from, MessageType::MsgAppendResponse);
+                to_send.index = last;
+                to_send.commit = self.raft_log.committed;
+                self.send(to_send);
+            }
+            None => {
+                let last = self.raft_log.last_index();
+                let hint = if m.index < last { m.index } else { last };
+                let (hint_index, hint_term) = self.raft_log.find_conflict_by_term(hint, m.log_term);
+                let mut to_send = new_message(m.from, MessageType::MsgAppendResponse);
+                to_send.index = m.index;
+                to_send.reject = true;
+                to_send.reject_hint = hint_index;
+                to_send.log_term = match hint_term {
+                    Some(t) => t,
+                    None => 0,
+                };
+                to_send.commit = self.raft_log.committed;
+                self.send(to_send);
+            }
+        }
+    }
+
+    /// Commits up to what the leader says and answers.
+    #[total]
+    pub fn handle_heartbeat(&mut self, m: &Message)
+        ensures { self.new ≡ specs.handle_heartbeat self.old m.now }
+    {
+        self.raft_log.commit_to(m.commit);
+        let mut to_send = new_message(m.from, MessageType::MsgHeartbeatResponse);
+        to_send.commit = self.raft_log.committed;
+        self.send(to_send);
+    }
+
+    // ---- Leaders
+
+    #[total]
+    fn after_update(&mut self, k: usize, m: &Message, old_paused: bool)
+        ensures { self.new ≡ specs.after_update self.old k m.now old_paused }
+    {
+        if k >= self.prs.progress.len() {
+            return;
+        }
+        let id = self.prs.progress[k].0;
+        let mut p = self.prs.progress[k].1.copy();
+        match p.state {
+            ProgressState::Probe => p.become_replicate(),
+            ProgressState::Replicate => p.ins.free_to(m.index),
+        }
+        self.prs.progress[k] = (id, p);
+        if self.maybe_commit() {
+            self.bcast_append();
+        } else if old_paused {
+            self.send_append(k);
+        }
+        self.send_append_aggressively(k);
+    }
+
+    #[total]
+    fn after_reject(&mut self, k: usize, m: &Message, hint: u64)
+        ensures { self.new ≡ specs.after_reject self.old k m.now hint }
+    {
+        if k >= self.prs.progress.len() {
+            return;
+        }
+        let id = self.prs.progress[k].0;
+        let mut p = self.prs.progress[k].1.copy();
+        if !p.maybe_decr_to(m.index, hint) {
+            return;
+        }
+        match p.state {
+            ProgressState::Replicate => p.become_probe(),
+            ProgressState::Probe => {}
+        }
+        self.prs.progress[k] = (id, p);
+        self.send_append(k);
+    }
+
+    #[total]
+    fn next_probe(&self, m: &Message) -> u64
+        ensures { result ≡ specs.next_probe self.now m.now }
+    {
+        if m.reject && m.log_term > 0 {
+            self.raft_log.find_conflict_by_term(m.reject_hint, m.log_term).0
+        } else {
+            m.reject_hint
+        }
+    }
+
+    #[total]
+    fn handle_append_response_at(&mut self, k: usize, m: &Message)
+        ensures { self.new ≡ specs.handle_append_response_at self.old k m.now }
+    {
+        if k >= self.prs.progress.len() {
+            return;
+        }
+        let hint = self.next_probe(m);
+        let id = self.prs.progress[k].0;
+        let mut p = self.prs.progress[k].1.copy();
+        p.recent_active = true;
+        p.update_committed(m.commit);
+        if m.reject {
+            self.prs.progress[k] = (id, p);
+            self.after_reject(k, m, hint);
+            return;
+        }
+        self.accept_at(k, m, id, p);
+    }
+
+    #[total]
+    fn accept_at(&mut self, k: usize, m: &Message, id: u64, mut p: Progress)
+        requires { k < length self.old.prs.progress }
+        requires { id ≡ specs.id_at self.old k }
+        ensures { self.new ≡ specs.accept_at self.old k m.now p }
+    {
+        let old_paused = p.is_paused();
+        let updated = p.maybe_update(m.index);
+        self.prs.progress[k] = (id, p);
+        if updated {
+            self.after_update(k, m, old_paused);
+        }
+    }
+
+    #[total]
+    fn handle_append_response(&mut self, m: &Message)
+        ensures { self.new ≡ specs.handle_append_response self.old m.now }
+    {
+        match self.prs.position(m.from) {
+            None => {}
+            Some(k) => {
+                if k < self.prs.progress.len() {
+                    self.handle_append_response_at(k, m);
+                }
+            }
+        }
+    }
+
+    #[total]
+    fn heartbeat_response_at(&mut self, k: usize, m: &Message)
+        ensures { self.new ≡ specs.heartbeat_response_at self.old k m.now }
+    {
+        if k >= self.prs.progress.len() {
+            return;
+        }
+        let id = self.prs.progress[k].0;
+        let mut p = self.prs.progress[k].1.copy();
+        p.update_committed(m.commit);
+        p.recent_active = true;
+        p.resume();
+        let replicate = match p.state {
+            ProgressState::Replicate => true,
+            ProgressState::Probe => false,
+        };
+        if replicate && p.ins.full() {
+            p.ins.free_first_one();
+        }
+        let matched = p.matched;
+        self.prs.progress[k] = (id, p);
+        if matched < self.raft_log.last_index() {
+            self.send_append(k);
+        }
+    }
+
+    #[total]
+    fn handle_heartbeat_response(&mut self, m: &Message)
+        ensures { self.new ≡ specs.handle_heartbeat_response self.old m.now }
+    {
+        match self.prs.position(m.from) {
+            None => {}
+            Some(k) => {
+                if k < self.prs.progress.len() {
+                    self.heartbeat_response_at(k, m);
+                }
+            }
+        }
+    }
+
+    #[total]
+    fn check_quorum_active(&mut self)
+        ensures { self.new ≡ specs.check_quorum_active self.old }
+    {
+        let id = self.id;
+        if !self.prs.quorum_recently_active(id) {
+            let term = self.term;
+            self.become_follower(term, 0);
+        }
+    }
+
+    #[total]
+    fn propose(&mut self, m: &Message) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.propose self.old m.now }
+    {
+        if m.entries.is_empty() || self.prs.position(self.id).is_none() {
+            return Err(Error::ProposalDropped);
+        }
+        self.append_entry(&m.entries);
+        self.bcast_append();
+        Ok(())
+    }
+
+    #[total]
+    fn step_leader(&mut self, m: &Message) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.step_leader self.old m.now }
+    {
+        match m.msg_type {
+            MessageType::MsgBeat => self.bcast_heartbeat(),
+            MessageType::MsgCheckQuorum => self.check_quorum_active(),
+            MessageType::MsgPropose => return self.propose(m),
+            MessageType::MsgAppendResponse => self.handle_append_response(m),
+            MessageType::MsgHeartbeatResponse => self.handle_heartbeat_response(m),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[total]
+    fn step_candidate(&mut self, m: &Message) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.step_candidate self.old m.now }
+    {
+        match m.msg_type {
+            MessageType::MsgPropose => return Err(Error::ProposalDropped),
+            MessageType::MsgAppend => {
+                self.become_follower(m.term, m.from);
+                self.handle_append_entries(m);
+            }
+            MessageType::MsgHeartbeat => {
+                self.become_follower(m.term, m.from);
+                self.handle_heartbeat(m);
+            }
+            MessageType::MsgRequestPreVoteResponse => {
+                if is_pre_candidate(self.state) {
+                    self.poll(m.from, !m.reject);
+                    self.maybe_commit_by_vote(m);
+                }
+            }
+            MessageType::MsgRequestVoteResponse => {
+                if !is_pre_candidate(self.state) {
+                    self.poll(m.from, !m.reject);
+                    self.maybe_commit_by_vote(m);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[total]
+    fn step_follower(&mut self, m: &Message) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.step_follower self.old m.now }
+    {
+        match m.msg_type {
+            MessageType::MsgPropose => {
+                if self.leader_id == 0 {
+                    return Err(Error::ProposalDropped);
+                }
+                let mut f = copy_message(m);
+                f.to = self.leader_id;
+                self.send(f);
+            }
+            MessageType::MsgAppend => {
+                self.election_elapsed = 0;
+                self.leader_id = m.from;
+                self.handle_append_entries(m);
+            }
+            MessageType::MsgHeartbeat => {
+                self.election_elapsed = 0;
+                self.leader_id = m.from;
+                self.handle_heartbeat(m);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // ---- Step
+
+    #[total]
+    fn step_body(&mut self, m: &Message) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.step_body self.old m.now }
+    {
+        match m.msg_type {
+            MessageType::MsgHup => {
+                self.hup();
+                Ok(())
+            }
+            MessageType::MsgRequestVote => {
+                self.handle_vote(m);
+                Ok(())
+            }
+            MessageType::MsgRequestPreVote => {
+                self.handle_vote(m);
+                Ok(())
+            }
+            _ => match self.state {
+                StateRole::Leader => self.step_leader(m),
+                StateRole::Follower => self.step_follower(m),
+                StateRole::Candidate => self.step_candidate(m),
+                StateRole::PreCandidate => self.step_candidate(m),
+            },
+        }
+    }
+
+    #[total]
+    fn in_lease(&self) -> bool
+        ensures { result ≡ specs.in_lease self.now }
+    {
+        self.check_quorum && self.leader_id != 0 && self.election_elapsed < self.election_timeout
+    }
+
+    #[total]
+    fn follow_higher(&mut self, m: &Message)
+        ensures { self.new ≡ specs.follow_higher self.old m.now }
+    {
+        if is_pre_vote(m.msg_type) || (is_pre_vote_response(m.msg_type) && !m.reject) {
+            return;
+        }
+        let leader = if from_leader(m.msg_type) { m.from } else { 0 };
+        self.become_follower(m.term, leader);
+    }
+
+    #[total]
+    fn lower_term(&mut self, m: &Message)
+        ensures { self.new ≡ specs.lower_term self.old m.now }
+    {
+        if (self.check_quorum || self.pre_vote) && from_leader(m.msg_type) {
+            self.send(new_message(m.from, MessageType::MsgAppendResponse));
+        } else if is_pre_vote(m.msg_type) {
+            let mut to_send = new_message(m.from, MessageType::MsgRequestPreVoteResponse);
+            to_send.term = self.term;
+            to_send.reject = true;
+            self.send(to_send);
+        }
+    }
+
+    /// Takes one message: a tick's, a proposal, or one from another node.
+    #[total]
+    pub fn step(&mut self, m: &Message) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.step self.old m.now }
+    {
+        if unsent(m) {
+            return Ok(());
+        }
+        if m.term == 0 {
+            return self.step_body(m);
+        }
+        if self.term < m.term {
+            if is_vote_request(m.msg_type) && self.in_lease() {
+                return Ok(());
+            }
+            self.follow_higher(m);
+            return self.step_body(m);
+        }
+        if m.term < self.term {
+            self.lower_term(m);
+            return Ok(());
+        }
+        self.step_body(m)
+    }
+
+    // ---- Ticks
+
+    #[total]
+    fn tick_election(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.tick_election self.old }
+    {
+        self.election_elapsed = self.election_elapsed.saturating_add(1);
+        if self.election_elapsed < self.randomized_election_timeout || !self.promotable {
+            return false;
+        }
+        self.election_elapsed = 0;
+        let mut m = new_message(0, MessageType::MsgHup);
+        m.from = self.id;
+        let _ = self.step(&m);
+        true
+    }
+
+    #[total]
+    fn quorum_tick(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.quorum_tick self.old }
+    {
+        if self.election_elapsed >= self.election_timeout {
+            self.election_elapsed = 0;
+            if self.check_quorum {
+                let mut m = new_message(0, MessageType::MsgCheckQuorum);
+                m.from = self.id;
+                let _ = self.step(&m);
+                return true;
+            }
+        }
+        false
+    }
+
+    #[total]
+    fn beat_tick(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.beat_tick self.old }
+    {
+        if is_leader(self.state) && self.heartbeat_elapsed >= self.heartbeat_timeout {
+            self.heartbeat_elapsed = 0;
+            let mut m = new_message(0, MessageType::MsgBeat);
+            m.from = self.id;
+            let _ = self.step(&m);
+            return true;
+        }
+        false
+    }
+
+    #[total]
+    fn tick_heartbeat(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.tick_heartbeat self.old }
+    {
+        self.heartbeat_elapsed = self.heartbeat_elapsed.saturating_add(1);
+        self.election_elapsed = self.election_elapsed.saturating_add(1);
+        let q = self.quorum_tick();
+        let b = self.beat_tick();
+        q || b
+    }
+
+    /// One tick of the clock: a leader may send heartbeats, another node may start an election, which it says.
+    #[total]
+    pub fn tick(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.tick self.old }
+    {
+        if is_leader(self.state) { self.tick_heartbeat() } else { self.tick_election() }
+    }
+
+    // ---- On persisting entries
+
+    #[total]
+    fn self_persisted(&mut self, at: Option<usize>, index: u64)
+        ensures { self.new ≡ specs.self_persisted self.old at index }
+    {
+        match at {
+            None => {}
+            Some(k) => {
+                if k >= self.prs.progress.len() {
+                    return;
+                }
+                let id = self.prs.progress[k].0;
+                let mut p = self.prs.progress[k].1.copy();
+                let updated = p.maybe_update(index);
+                self.prs.progress[k] = (id, p);
+                if updated && self.maybe_commit() {
+                    self.bcast_append();
+                }
+            }
+        }
+    }
+
+    /// Records that the storage holds the entries up to `index`, whose term is `term`.
+    #[total]
+    pub fn on_persist_entries(&mut self, index: u64, term: u64)
+        ensures { self.new ≡ specs.on_persist_entries self.old index term }
+    {
+        let update = self.raft_log.maybe_persist(index, term);
+        if update && is_leader(self.state) {
+            let at = self.prs.position(self.id);
+            self.self_persisted(at, index);
+        }
+    }
+
+    // ---- A new node
+
+    #[total]
+    fn load_state(&mut self, hs: HardState)
+        ensures { self.new ≡ specs.load_state self.old hs }
+    {
+        self.raft_log.committed = hs.commit;
+        self.term = hs.term;
+        self.vote = hs.vote;
+    }
+
+    #[total]
+    fn started(&mut self, applied: u64)
+        ensures { self.new ≡ specs.started self.old applied }
+    {
+        if applied != 0 {
+            self.commit_apply(applied);
+        }
+        let term = self.term;
+        self.become_follower(term, 0);
+    }
+
+    /// A follower over `store` with the settings `c`. ConfigInvalid if they make no sense, or if the commit index of
+    /// the stored hard state is outside the log.
+    #[total]
+    pub fn new(c: &Config, store: MemStorage) -> Result<Raft, Error>
+        ensures { result ≡ specs.new c.now store }
+    {
+        if c.validate().is_err() {
+            return Err(Error::ConfigInvalid);
+        }
+        let state = store.initial_state();
+        let hs = state.hard_state;
+        let next = store.last_index().saturating_add(1);
+        let promotable = contains(&state.voters, c.id);
+        let prs = ProgressTracker::new(&state.voters, next, c.max_inflight_msgs);
+        let mut r = Raft {
+            term: 0,
+            vote: 0,
+            id: c.id,
+            raft_log: RaftLog::new(store),
+            state: StateRole::Follower,
+            promotable,
+            leader_id: 0,
+            election_elapsed: 0,
+            heartbeat_elapsed: 0,
+            check_quorum: c.check_quorum,
+            pre_vote: c.pre_vote,
+            heartbeat_timeout: c.heartbeat_tick,
+            election_timeout: c.election_tick,
+            randomized_election_timeout: 0,
+            min_election_timeout: c.min_election_tick(),
+            max_election_timeout: c.max_election_tick(),
+            seed: c.id,
+            prs,
+            msgs: Vec::new(),
+        };
+        if hs.term == 0 && hs.vote == 0 && hs.commit == 0 {
+            r.started(c.applied);
+            return Ok(r);
+        }
+        if hs.commit < r.raft_log.committed || r.raft_log.last_index() < hs.commit {
+            return Err(Error::ConfigInvalid);
+        }
+        r.load_state(hs);
+        r.started(c.applied);
+        Ok(r)
+    }
+}
+
+// ---- RawNode
+
+/// What a `Ready` remembers until it is advanced: its number and its last entry.
+#[derive(Clone, Copy, Debug, Drop)]
+pub struct ReadyRecord {
+    pub number: u64,
+    pub last_entry: Option<(u64, u64)>,
+}
+
+impl Model for ReadyRecord {
+    ghost Value = { specs.ReadyRecord };
+    ghost ReadyRecord = { λ number last_entry. record { number = number; last_entry = last_entry } };
+}
+
+/// What to do after a `Ready`: the new commit index, the entries to apply and the messages to send.
+#[derive(Debug, Drop)]
+pub struct LightReady {
+    commit_index: Option<u64>,
+    committed_entries: Vec<Entry>,
+    messages: Vec<Message>,
+}
+
+impl Model for LightReady {
+    ghost Value = { specs.LightReady };
+    ghost LightReady = {
+        λ commit_index committed_entries messages.
+          record { commit_index = commit_index; committed_entries = committed_entries; messages = messages }
+    };
+}
+
+impl LightReady {
+    #[total]
+    pub fn commit_index(&self) -> Option<u64>
+        ensures { result ≡ self.now.commit_index }
+    {
+        self.commit_index
+    }
+
+    #[total]
+    pub fn committed_entries(&self) -> &[Entry]
+        ensures { result.now ≡ self.now.committed_entries }
+    {
+        &self.committed_entries
+    }
+
+    #[total]
+    pub fn messages(&self) -> &[Message]
+        ensures { result.now ≡ self.now.messages }
+    {
+        &self.messages
+    }
+
+    #[total]
+    pub fn take_messages(&mut self) -> Vec<Message>
+        ensures { result ≡ self.old.messages }
+        ensures { self.new ≡ record self.old { messages = [] } }
+    {
+        let mut out = Vec::new();
+        core::mem::swap(&mut out, &mut self.messages);
+        out
+    }
+}
+
+/// What the node has for the application: the entries to store, the state to store, the messages to send and the
+/// entries to apply.
+#[derive(Debug, Drop)]
+pub struct Ready {
+    number: u64,
+    ss: Option<SoftState>,
+    hs: Option<HardState>,
+    entries: Vec<Entry>,
+    light: LightReady,
+    is_persisted_msg: bool,
+    must_sync: bool,
+}
+
+impl Model for Ready {
+    ghost Value = { specs.Ready };
+    ghost Ready = {
+        λ number ss hs entries light is_persisted_msg must_sync.
+          record { number = number; ss = ss; hs = hs; entries = entries; light = light;
+                   is_persisted_msg = is_persisted_msg; must_sync = must_sync }
+    };
+}
+
+impl Ready {
+    #[total]
+    pub fn number(&self) -> u64
+        ensures { result ≡ self.now.number }
+    {
+        self.number
+    }
+
+    #[total]
+    pub fn ss(&self) -> Option<SoftState>
+        ensures { result ≡ self.now.ss }
+    {
+        self.ss
+    }
+
+    #[total]
+    pub fn hs(&self) -> Option<HardState>
+        ensures { result ≡ self.now.hs }
+    {
+        self.hs
+    }
+
+    /// The entries to store before sending the persisted messages.
+    #[total]
+    pub fn entries(&self) -> &[Entry]
+        ensures { result.now ≡ self.now.entries }
+    {
+        &self.entries
+    }
+
+    #[total]
+    pub fn committed_entries(&self) -> &[Entry]
+        ensures { result.now ≡ self.now.light.committed_entries }
+    {
+        &self.light.committed_entries
+    }
+
+    /// The messages to send now: a leader's.
+    #[total]
+    pub fn take_messages(&mut self) -> Vec<Message>
+        ensures { result ≡ cond self.old.is_persisted_msg [] self.old.light.messages }
+        ensures {
+            self.new ≡ cond self.old.is_persisted_msg self.old
+                (record self.old { light = record self.old.light { messages = [] } })
+        }
+    {
+        if self.is_persisted_msg {
+            return Vec::new();
+        }
+        self.light.take_messages()
+    }
+
+    /// The messages to send after storing the entries and the hard state: those of a node that is not the leader.
+    #[total]
+    pub fn take_persisted_messages(&mut self) -> Vec<Message>
+        ensures { result ≡ cond self.old.is_persisted_msg self.old.light.messages [] }
+        ensures {
+            self.new ≡ cond self.old.is_persisted_msg
+                (record self.old { light = record self.old.light { messages = [] } }) self.old
+        }
+    {
+        if !self.is_persisted_msg {
+            return Vec::new();
+        }
+        self.light.take_messages()
+    }
+
+    #[total]
+    pub fn must_sync(&self) -> bool
+        ensures { result ≡ self.now.must_sync }
+    {
+        self.must_sync
+    }
+}
+
+/// A node for an application: it gives out what to store, send and apply as a `Ready`, as `raft::RawNode`.
+#[derive(Debug, Drop)]
+pub struct RawNode {
+    pub raft: Raft,
+    prev_ss: SoftState,
+    prev_hs: HardState,
+    max_number: u64,
+    records: Vec<ReadyRecord>,
+    commit_since_index: u64,
+}
+
+impl Model for RawNode {
+    ghost Value = { specs.Node };
+    ghost RawNode = {
+        λ raft prev_ss prev_hs max_number records commit_since_index.
+          record { raft = raft; prev_ss = prev_ss; prev_hs = prev_hs; max_number = max_number; records = records;
+                   commit_since_index = commit_since_index }
+    };
+}
+
+#[total]
+fn last_entry_of(es: &[Entry]) -> Option<(u64, u64)>
+    ensures { result ≡ specs.last_entry_of es.now }
+{
+    let n = es.len();
+    if n == 0 {
+        return None;
+    }
+    Some((es[n - 1].index, es[n - 1].term))
+}
+
+/// The records up to `number` leave; gives the last entry among them.
+#[total]
+fn persisted_upto(records: &[ReadyRecord], number: u64) -> (Vec<ReadyRecord>, Option<(u64, u64)>)
+    ensures { result ≡ specs.persisted_upto records.now number None }
+{
+    let mut last: Option<(u64, u64)> = None;
+    let mut rest = Vec::new();
+    let mut stopped = false;
+    for r in records {
+        if stopped || number < r.number {
+            stopped = true;
+            rest.push(*r);
+        } else if r.last_entry.is_some() {
+            last = r.last_entry;
+        }
+    }
+    (rest, last)
+}
+
+impl RawNode {
+    #[total]
+    pub fn raft(&self) -> &Raft
+        ensures { result.now ≡ self.now.raft }
+    {
+        &self.raft
+    }
+
+    /// A node over `store` with the settings `config`. ConfigInvalid as for `Raft::new`.
+    #[total]
+    pub fn new(config: &Config, store: MemStorage) -> Result<RawNode, Error>
+        ensures { result ≡ specs.node_new config.now store }
+    {
+        match Raft::new(config, store) {
+            Err(e) => Err(e),
+            Ok(r) => {
+                let prev_ss = r.soft_state();
+                let prev_hs = r.hard_state();
+                Ok(RawNode { raft: r, prev_ss, prev_hs, max_number: 0, records: Vec::new(), commit_since_index: config.applied })
+            }
+        }
+    }
+
+    #[total]
+    pub fn tick(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.node_tick self.old }
+    {
+        self.raft.tick()
+    }
+
+    /// Starts an election now.
+    #[total]
+    pub fn campaign(&mut self) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.node_campaign self.old }
+    {
+        self.raft.step(&new_message(0, MessageType::MsgHup))
+    }
+
+    /// Proposes an entry with `data` and `context`. ProposalDropped if there is no leader to take it.
+    #[total]
+    pub fn propose(&mut self, context: Vec<u8>, data: Vec<u8>) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.node_propose self.old context «data» }
+    {
+        let mut m = new_message(0, MessageType::MsgPropose);
+        m.from = self.raft.id;
+        m.entries.push(Entry { term: 0, index: 0, data, context });
+        self.raft.step(&m)
+    }
+
+    /// Takes a message from another node. StepLocalMsg for a message that a node makes for itself, StepPeerNotFound
+    /// for an answer from a node that is not a voter.
+    #[total]
+    pub fn step(&mut self, m: &Message) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.node_step self.old m.now }
+    {
+        if is_local_msg(m.msg_type) {
+            return Err(Error::StepLocalMsg);
+        }
+        if self.raft.prs.position(m.from).is_some() || !is_response_msg(m.msg_type) {
+            return self.raft.step(m);
+        }
+        Err(Error::StepPeerNotFound)
+    }
+
+    #[total]
+    fn gen_light_ready(&mut self) -> LightReady
+        ensures { (self.new, result) ≡ specs.gen_light_ready self.old }
+    {
+        let ce = match self.raft.raft_log.next_entries_since(self.commit_since_index) {
+            Some(es) => es,
+            None => Vec::new(),
+        };
+        let n = ce.len();
+        if n != 0 {
+            self.commit_since_index = ce[n - 1].index;
+        }
+        let mut messages = Vec::new();
+        core::mem::swap(&mut messages, &mut self.raft.msgs);
+        LightReady { commit_index: None, committed_entries: ce, messages }
+    }
+
+    /// Whether there is anything to store, send or apply.
+    #[total]
+    pub fn has_ready(&self) -> bool
+        ensures { result ≡ specs.has_ready self.now }
+    {
+        !self.raft.msgs.is_empty()
+            || !same_ss(self.raft.soft_state(), self.prev_ss)
+            || !same_hs(self.raft.hard_state(), self.prev_hs)
+            || !self.raft.raft_log.unstable.entries.is_empty()
+            || self.raft.raft_log.has_next_entries_since(self.commit_since_index)
+    }
+
+    /// What there is to store, send and apply now.
+    #[total]
+    pub fn ready(&mut self) -> Ready
+        ensures { (self.new, result) ≡ specs.ready self.old }
+    {
+        let number = self.max_number.saturating_add(1);
+        if !is_leader(self.prev_ss.raft_state) && is_leader(self.raft.state) {
+            self.records = Vec::new();
+        }
+        let ss = self.raft.soft_state();
+        let hs = self.raft.hard_state();
+        let mut entries = Vec::new();
+        extend_entries(&mut entries, &self.raft.raft_log.unstable.entries);
+        let last_entry = last_entry_of(&entries);
+        let changed_ss = !same_ss(ss, self.prev_ss);
+        let changed_hs = !same_hs(hs, self.prev_hs);
+        let must_sync = (changed_hs && !(hs.vote == self.prev_hs.vote && hs.term == self.prev_hs.term))
+            || !entries.is_empty();
+        let is_persisted_msg = !is_leader(self.raft.state);
+        let light = self.gen_light_ready();
+        self.max_number = number;
+        self.records.push(ReadyRecord { number, last_entry });
+        Ready {
+            number,
+            ss: if changed_ss { Some(ss) } else { None },
+            hs: if changed_hs { Some(hs) } else { None },
+            entries,
+            light,
+            is_persisted_msg,
+            must_sync,
+        }
+    }
+
+    #[total]
+    fn commit_ready(&mut self, rd: &Ready)
+        ensures { self.new ≡ specs.commit_ready self.old rd.now }
+    {
+        if let Some(ss) = rd.ss {
+            self.prev_ss = ss;
+        }
+        if let Some(hs) = rd.hs {
+            self.prev_hs = hs;
+        }
+        let n = self.records.len();
+        if n == 0 {
+            return;
+        }
+        if let Some((index, term)) = self.records[n - 1].last_entry {
+            self.raft.raft_log.stable_entries(index, term);
+        }
+    }
+
+    #[total]
+    fn on_persist_ready(&mut self, number: u64)
+        ensures { self.new ≡ specs.on_persist_ready self.old number }
+    {
+        let (rest, last) = persisted_upto(&self.records, number);
+        self.records = rest;
+        match last {
+            None => {}
+            Some((index, term)) => {
+                if index != 0 {
+                    self.raft.on_persist_entries(index, term);
+                }
+            }
+        }
+    }
+
+    /// Records that the entries and the hard state of `rd` are stored, and gives what follows from it.
+    #[total]
+    pub fn advance_append(&mut self, rd: Ready) -> LightReady
+        ensures { (self.new, result) ≡ specs.advance_append self.old rd }
+    {
+        self.commit_ready(&rd);
+        let number = self.max_number;
+        self.on_persist_ready(number);
+        let light = self.gen_light_ready();
+        self.note_commit(light)
+    }
+
+    #[total]
+    fn note_commit(&mut self, mut light: LightReady) -> LightReady
+        ensures { (self.new, result) ≡ specs.note_commit self.old light }
+    {
+        let committed = self.raft.raft_log.committed;
+        if self.prev_hs.commit < committed {
+            self.prev_hs.commit = committed;
+            light.commit_index = Some(committed);
+        }
+        light
+    }
+
+    #[total]
+    pub fn advance_apply_to(&mut self, applied: u64)
+        ensures { self.new ≡ specs.advance_apply_to self.old applied }
+    {
+        self.raft.commit_apply(applied);
+    }
+
+    #[total]
+    pub fn advance_apply(&mut self)
+        ensures { self.new ≡ specs.advance_apply self.old }
+    {
+        let applied = self.commit_since_index;
+        self.raft.commit_apply(applied);
+    }
+
+    /// `advance_append`, then marks as applied the entries that `rd` gave to apply.
+    #[total]
+    pub fn advance(&mut self, rd: Ready) -> LightReady
+        ensures { (self.new, result) ≡ specs.advance self.old rd }
+    {
+        let applied = self.commit_since_index;
+        let light = self.advance_append(rd);
+        self.advance_apply_to(applied);
+        light
+    }
+
+    #[total]
+    pub fn store(&self) -> &MemStorage
+        ensures { result.now ≡ self.now.raft.raft_log.store }
+    {
+        &self.raft.raft_log.store
+    }
+
+    #[total]
+    pub fn mut_store(&mut self) -> &mut MemStorage
+        ensures { result.old ≡ self.old.raft.raft_log.store }
+        ensures {
+            self.new ≡ record self.old { raft = record self.old.raft {
+                raft_log = record self.old.raft.raft_log { store = result.new } } }
+        }
+    {
+        &mut self.raft.raft_log.store
+    }
+}

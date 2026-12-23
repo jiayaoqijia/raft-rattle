@@ -1,0 +1,714 @@
+// Copyright 2026 The raft-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The log of raft 0.7.0: its entries, `MemStorage`, the entries not yet stored (`Unstable`), and `RaftLog` over
+//! both, without snapshots or compaction. Each function's contract is the definition of the same name in
+//! `log/specs/Lib.antt`, with `store_` before the names of `MemStorage` and `unstable_` before those of `Unstable`.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+/// An entry of the log, as `eraftpb::Entry` with the type left out: every entry is a normal one.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Entry {
+    pub term: u64,
+    pub index: u64,
+    pub data: Vec<u8>,
+    pub context: Vec<u8>,
+}
+
+impl Model for Entry {
+    ghost Value = { specs.Entry };
+    ghost Entry = { λ term index «data» context. record { term = term; index = index; «data» = «data»; context = context } };
+}
+
+/// The state that a node keeps on disk: its term, its vote and its commit index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub struct HardState {
+    pub term: u64,
+    pub vote: u64,
+    pub commit: u64,
+}
+
+impl Model for HardState {
+    ghost Value = { specs.HardState };
+    ghost HardState = { λ term vote commit. record { term = term; vote = vote; commit = commit } };
+}
+
+/// The errors of the log and of the node, as `raft::Error` and `raft::StorageError` in one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum Error {
+    Compacted,
+    Unavailable,
+    StepLocalMsg,
+    StepPeerNotFound,
+    ProposalDropped,
+    ConfigInvalid,
+}
+
+/// What a node reads from its storage when it starts: the hard state and the voters.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct RaftState {
+    pub hard_state: HardState,
+    pub voters: Vec<u64>,
+}
+
+impl Model for RaftState {
+    ghost Value = { specs.RaftState };
+    ghost RaftState = { λ hard_state voters. record { hard_state = hard_state; voters = voters } };
+}
+
+/// A copy of an entry.
+#[total]
+pub fn copy_entry(e: &Entry) -> Entry
+    ensures { result ≡ e.now }
+{
+    Entry { term: e.term, index: e.index, data: e.data.clone(), context: e.context.clone() }
+}
+
+/// Copies of the entries of `es` from `lo` up to `hi`.
+#[total]
+pub fn copy_between(es: &[Entry], lo: usize, hi: usize) -> Vec<Entry>
+    requires { lo ≤ hi × hi ≤ length es.now }
+    ensures { result ≡ specs.between es.now lo hi }
+{
+    let mut out = Vec::new();
+    let mut i = lo;
+    while i < hi {
+        out.push(copy_entry(&es[i]));
+        i = i + 1;
+    }
+    out
+}
+
+/// Adds copies of `es` to the end of `to`.
+#[total]
+pub fn extend_entries(to: &mut Vec<Entry>, es: &[Entry])
+    ensures { to.new ≡ to.old ++ es.now }
+{
+    for e in es {
+        to.push(copy_entry(e));
+    }
+}
+
+// ---- MemStorage
+
+/// The entries and the state of a node in memory, as `raft::storage::MemStorage` without its lock, snapshots or
+/// compaction: the entries are numbered from 1.
+#[derive(Debug, Drop)]
+pub struct MemStorage {
+    hard_state: HardState,
+    voters: Vec<u64>,
+    entries: Vec<Entry>,
+}
+
+impl Model for MemStorage {
+    ghost Value = { specs.Store };
+    ghost MemStorage = { λ hard_state voters entries. record { hard_state = hard_state; voters = voters; entries = entries } };
+}
+
+impl MemStorage {
+    /// An empty storage whose voters are `voters`.
+    #[total]
+    pub fn new_with_conf_state(voters: Vec<u64>) -> MemStorage
+        ensures { result ≡ specs.store_new_with_conf_state voters }
+    {
+        MemStorage { hard_state: HardState { term: 0, vote: 0, commit: 0 }, voters, entries: Vec::new() }
+    }
+
+    #[total]
+    pub fn initial_state(&self) -> RaftState
+        ensures { result ≡ specs.store_initial_state self.now }
+    {
+        RaftState { hard_state: self.hard_state, voters: self.voters.clone() }
+    }
+
+    #[total]
+    pub fn hard_state(&self) -> HardState
+        ensures { result ≡ self.now.hard_state }
+    {
+        self.hard_state
+    }
+
+    #[total]
+    pub fn set_hardstate(&mut self, hs: HardState)
+        ensures { self.new ≡ specs.store_set_hardstate self.old hs }
+    {
+        self.hard_state = hs;
+    }
+
+    /// The stored entries.
+    #[total]
+    pub fn all(&self) -> &[Entry]
+        ensures { result.now ≡ self.now.entries }
+    {
+        &self.entries
+    }
+
+    #[total]
+    pub fn first_index(&self) -> u64
+        ensures { result ≡ specs.store_first_index self.now }
+    {
+        if self.entries.is_empty() { 1 } else { self.entries[0].index }
+    }
+
+    #[total]
+    pub fn last_index(&self) -> u64
+        ensures { result ≡ specs.store_last_index self.now }
+    {
+        let n = self.entries.len();
+        if n == 0 { 0 } else { self.entries[n - 1].index }
+    }
+
+    /// The term of the entry at `idx`: Compacted before the first entry, Unavailable after the last.
+    #[total]
+    pub fn term(&self, idx: u64) -> Result<u64, Error>
+        ensures { result ≡ specs.store_term self.now idx }
+    {
+        if idx == 0 {
+            return Ok(0);
+        }
+        let first = self.first_index();
+        if idx < first {
+            return Err(Error::Compacted);
+        }
+        if self.last_index() < idx || self.entries.len() as u64 <= idx - first {
+            return Err(Error::Unavailable);
+        }
+        Ok(self.entries[(idx - first) as usize].term)
+    }
+
+    /// Copies of the entries from `low` up to `high`: Compacted if `low` is before the first entry, Unavailable if
+    /// `high` is past the one after the last.
+    #[total]
+    pub fn entries(&self, low: u64, high: u64) -> Result<Vec<Entry>, Error>
+        ensures { result ≡ specs.store_entries self.now low high }
+    {
+        let first = self.first_index();
+        if low < first {
+            return Err(Error::Compacted);
+        }
+        if high < low || self.last_index().saturating_add(1) < high || (self.entries.len() as u64) < high - first {
+            return Err(Error::Unavailable);
+        }
+        Ok(copy_between(&self.entries, (low - first) as usize, (high - first) as usize))
+    }
+
+    /// Writes `ents` over the entries from the first of them on. Compacted if they begin before the first entry,
+    /// Unavailable if they leave a gap after the last.
+    #[total]
+    pub fn append(&mut self, ents: &[Entry]) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.store_append self.old ents.now }
+    {
+        if ents.is_empty() {
+            return Ok(());
+        }
+        let start = ents[0].index;
+        let first = self.first_index();
+        if start < first {
+            return Err(Error::Compacted);
+        }
+        if self.last_index().saturating_add(1) < start {
+            return Err(Error::Unavailable);
+        }
+        self.entries.truncate((start - first) as usize);
+        extend_entries(&mut self.entries, ents);
+        Ok(())
+    }
+
+    #[total]
+    fn has_entry_at(&self, index: u64) -> bool
+        ensures { result ≡ specs.store_has_entry_at self.now index }
+    {
+        !self.entries.is_empty() && index >= self.first_index() && index <= self.last_index()
+    }
+
+    /// Sets the commit index of the hard state to `index`, and its term to that entry's. Unavailable if there is no
+    /// entry at `index`.
+    #[total]
+    pub fn commit_to(&mut self, index: u64) -> Result<(), Error>
+        ensures { (self.new, result) ≡ specs.store_commit_to self.old index }
+    {
+        if !self.has_entry_at(index) {
+            return Err(Error::Unavailable);
+        }
+        let diff = index - self.first_index();
+        if diff >= self.entries.len() as u64 {
+            return Err(Error::Unavailable);
+        }
+        let term = self.entries[diff as usize].term;
+        self.hard_state.commit = index;
+        self.hard_state.term = term;
+        Ok(())
+    }
+}
+
+// ---- Unstable
+
+/// The entries that the node has not yet given to its storage, from `offset` on.
+#[derive(Debug, Drop)]
+pub struct Unstable {
+    pub entries: Vec<Entry>,
+    pub offset: u64,
+}
+
+impl Model for Unstable {
+    ghost Value = { specs.Unstable };
+    ghost Unstable = { λ entries offset. record { entries = entries; offset = offset } };
+}
+
+impl Unstable {
+    #[total]
+    pub fn new(offset: u64) -> Unstable
+        ensures { result ≡ specs.unstable_new offset }
+    {
+        Unstable { entries: Vec::new(), offset }
+    }
+
+    #[total]
+    pub fn maybe_last_index(&self) -> Option<u64>
+        ensures { result ≡ specs.unstable_maybe_last_index self.now }
+    {
+        let n = self.entries.len();
+        if n == 0 { None } else { Some(self.offset.saturating_add(n as u64) - 1) }
+    }
+
+    #[total]
+    pub fn maybe_term(&self, idx: u64) -> Option<u64>
+        ensures { result ≡ specs.unstable_maybe_term self.now idx }
+    {
+        let n = self.entries.len();
+        if idx < self.offset || n == 0 {
+            return None;
+        }
+        if self.offset.saturating_add(n as u64) - 1 < idx || n as u64 <= idx - self.offset {
+            return None;
+        }
+        Some(self.entries[(idx - self.offset) as usize].term)
+    }
+
+    /// Forgets the entries once they are stored, if the last of them is at `index` with `term`.
+    #[total]
+    pub fn stable_entries(&mut self, index: u64, term: u64)
+        ensures { self.new ≡ specs.unstable_stable_entries self.old index term }
+    {
+        let n = self.entries.len();
+        if n == 0 {
+            return;
+        }
+        if self.entries[n - 1].index == index && self.entries[n - 1].term == term {
+            self.entries = Vec::new();
+            self.offset = index.saturating_add(1);
+        }
+    }
+
+    /// Writes `ents` over the entries from the first of them on.
+    #[total]
+    pub fn truncate_and_append(&mut self, ents: &[Entry])
+        ensures { self.new ≡ specs.unstable_truncate_and_append self.old ents.now }
+    {
+        if ents.is_empty() {
+            return;
+        }
+        let after = ents[0].index;
+        let upper = self.offset.saturating_add(self.entries.len() as u64);
+        if after == upper {
+            extend_entries(&mut self.entries, ents);
+        } else if after <= self.offset {
+            self.offset = after;
+            self.entries = Vec::new();
+            extend_entries(&mut self.entries, ents);
+        } else if upper < after {
+        } else {
+            self.entries.truncate((after - self.offset) as usize);
+            extend_entries(&mut self.entries, ents);
+        }
+    }
+
+    /// Copies of the entries from `lo` up to `hi`, or none if those are not all here.
+    #[total]
+    pub fn slice(&self, lo: u64, hi: u64) -> Vec<Entry>
+        ensures { result ≡ specs.unstable_slice self.now lo hi }
+    {
+        if hi < lo || lo < self.offset || (self.entries.len() as u64) < hi - self.offset {
+            return Vec::new();
+        }
+        copy_between(&self.entries, (lo - self.offset) as usize, (hi - self.offset) as usize)
+    }
+}
+
+// ---- RaftLog
+
+/// The log of a node: the entries in its storage, then those not yet stored, with the indices of the last entry that
+/// is committed, stored and applied.
+#[derive(Debug, Drop)]
+pub struct RaftLog {
+    pub store: MemStorage,
+    pub unstable: Unstable,
+    pub committed: u64,
+    pub persisted: u64,
+    pub applied: u64,
+}
+
+impl Model for RaftLog {
+    ghost Value = { specs.Log };
+    ghost RaftLog = {
+        λ store unstable committed persisted applied.
+          record { store = store; unstable = unstable; committed = committed; persisted = persisted; applied = applied }
+    };
+}
+
+/// Whether `ents` are numbered from `prev + 1` on, one by one, each with a term.
+#[total]
+pub fn numbered(prev: u64, ents: &[Entry]) -> bool
+    ensures { result ≡ specs.numbered prev ents.now }
+{
+    let mut next = prev;
+    for e in ents {
+        if next == u64::MAX || e.index != next + 1 || e.term == 0 {
+            return false;
+        }
+        next = next + 1;
+    }
+    true
+}
+
+impl RaftLog {
+    #[total]
+    pub fn new(store: MemStorage) -> RaftLog
+        ensures { result ≡ specs.new store }
+    {
+        let first = store.first_index();
+        let last = store.last_index();
+        RaftLog { store, unstable: Unstable::new(last.saturating_add(1)), committed: first.saturating_sub(1), persisted: last, applied: first.saturating_sub(1) }
+    }
+
+    #[total]
+    pub fn first_index(&self) -> u64
+        ensures { result ≡ specs.first_index self.now }
+    {
+        self.store.first_index()
+    }
+
+    #[total]
+    pub fn last_index(&self) -> u64
+        ensures { result ≡ specs.last_index self.now }
+    {
+        match self.unstable.maybe_last_index() {
+            Some(idx) => idx,
+            None => self.store.last_index(),
+        }
+    }
+
+    /// The term of the entry at `idx`, or 0 outside the log.
+    #[total]
+    pub fn term(&self, idx: u64) -> Result<u64, Error>
+        ensures { result ≡ specs.term self.now idx }
+    {
+        if idx < self.first_index().saturating_sub(1) || self.last_index() < idx {
+            return Ok(0);
+        }
+        match self.unstable.maybe_term(idx) {
+            Some(t) => Ok(t),
+            None => self.store.term(idx),
+        }
+    }
+
+    #[total]
+    pub fn last_term(&self) -> u64
+        ensures { result ≡ specs.last_term self.now }
+    {
+        match self.term(self.last_index()) {
+            Ok(t) => t,
+            Err(_) => 0,
+        }
+    }
+
+    #[total]
+    pub fn match_term(&self, idx: u64, term: u64) -> bool
+        ensures { result ≡ specs.match_term self.now idx term }
+    {
+        match self.term(idx) {
+            Ok(t) => t == term,
+            Err(_) => false,
+        }
+    }
+
+    /// The index of the first of `ents` whose term differs from the log's, or 0 if there is none.
+    #[total]
+    pub fn find_conflict(&self, ents: &[Entry]) -> u64
+        ensures { result ≡ specs.find_conflict self.now ents.now }
+    {
+        for e in ents {
+            if !self.match_term(e.index, e.term) {
+                return e.index;
+            }
+        }
+        0
+    }
+
+    /// From `index` back to the last entry whose term is at most `term`: its index and term.
+    #[total]
+    pub fn find_conflict_by_term(&self, index: u64, term: u64) -> (u64, Option<u64>)
+        ensures { result ≡ specs.find_conflict_by_term self.now index term }
+    {
+        if self.last_index() < index {
+            return (index, None);
+        }
+        let mut conflict_index = index;
+        let mut fuel = index.saturating_add(1);
+        while fuel > 0 {
+            match self.term(conflict_index) {
+                Ok(t) => {
+                    if t > term {
+                        conflict_index = conflict_index.saturating_sub(1);
+                    } else {
+                        return (conflict_index, Some(t));
+                    }
+                }
+                Err(_) => return (conflict_index, None),
+            }
+            fuel = fuel - 1;
+        }
+        (conflict_index, None)
+    }
+
+    /// Moves the commit index up to `to`, if that is an entry of the log.
+    #[total]
+    pub fn commit_to(&mut self, to: u64)
+        ensures { self.new ≡ specs.commit_to self.old to }
+    {
+        if self.committed < to && to <= self.last_index() {
+            self.committed = to;
+        }
+    }
+
+    /// Writes `ents` over the log from the first of them on, unless that would change a committed entry, and gives
+    /// the new last index.
+    #[total]
+    pub fn append(&mut self, ents: &[Entry]) -> u64
+        ensures { self.new ≡ specs.append self.old ents.now }
+        ensures last { result ≡ specs.last_index (specs.append self.old ents.now) }
+    {
+        if ents.is_empty() {
+            return self.last_index();
+        }
+        let first = ents[0].index;
+        if first == 0 || first - 1 < self.committed {
+            return self.last_index();
+        }
+        self.unstable.truncate_and_append(ents);
+        self.last_index()
+    }
+
+    #[total]
+    fn keep_from(&mut self, conflict: u64, idx: u64, ents: &[Entry])
+        ensures { self.new ≡ specs.keep_from self.old conflict idx ents.now }
+    {
+        if conflict == 0 {
+            return;
+        }
+        let start = conflict.saturating_sub(idx.saturating_add(1));
+        let persisted = self.persisted;
+        if (start as usize) < ents.len() {
+            self.append(&ents[start as usize..]);
+        } else {
+            self.append(&[]);
+        }
+        let before = conflict - 1;
+        self.persisted = if persisted < before { persisted } else { before };
+    }
+
+    #[total]
+    fn appended(&mut self, idx: u64, committed: u64, ents: &[Entry], conflict: u64) -> Option<(u64, u64)>
+        ensures { (self.new, result) ≡ specs.appended self.old idx committed ents.now conflict }
+    {
+        if conflict != 0 && conflict <= self.committed {
+            return None;
+        }
+        self.keep_from(conflict, idx, ents);
+        let last_new = idx.saturating_add(ents.len() as u64);
+        self.commit_to(if committed < last_new { committed } else { last_new });
+        Some((conflict, last_new))
+    }
+
+    /// Takes `ents` from the leader, after the entry at `idx` whose term is `term`, and commits up to `committed`.
+    /// The index of the first entry that differed and the last new index, or None if the log does not hold that
+    /// entry, or `ents` are not numbered from `idx + 1` on.
+    #[total]
+    pub fn maybe_append(&mut self, idx: u64, term: u64, committed: u64, ents: &[Entry]) -> Option<(u64, u64)>
+        ensures { (self.new, result) ≡ specs.maybe_append self.old idx term committed ents.now }
+    {
+        if self.last_index() < idx || !numbered(idx, ents) || !self.match_term(idx, term) {
+            return None;
+        }
+        let conflict = self.find_conflict(ents);
+        self.appended(idx, committed, ents, conflict)
+    }
+
+    #[total]
+    pub fn applied_to(&mut self, idx: u64)
+        ensures { self.new ≡ specs.applied_to self.old idx }
+    {
+        let most = if self.committed < self.persisted { self.committed } else { self.persisted };
+        if idx == 0 || most < idx || idx < self.applied {
+            return;
+        }
+        self.applied = idx;
+    }
+
+    #[total]
+    pub fn stable_entries(&mut self, index: u64, term: u64)
+        ensures { self.new ≡ specs.stable_entries self.old index term }
+    {
+        self.unstable.stable_entries(index, term);
+    }
+
+    #[total]
+    pub fn unstable_entries(&self) -> &[Entry]
+        ensures { result.now ≡ self.now.unstable.entries }
+    {
+        &self.unstable.entries
+    }
+
+    #[total]
+    fn stored_part(&self, low: u64, high: u64, stored: Result<Vec<Entry>, Error>) -> Result<Vec<Entry>, Error>
+        ensures { result ≡ specs.stored_part self.now low high stored }
+    {
+        match stored {
+            Err(e) => Err(e),
+            Ok(mut ents) => {
+                let offset = self.unstable.offset;
+                let unstable_high = if high < offset { high } else { offset };
+                if (ents.len() as u64) < unstable_high.saturating_sub(low) {
+                    return Ok(ents);
+                }
+                if offset < high {
+                    let from = if low < offset { offset } else { low };
+                    let rest = self.unstable.slice(from, high);
+                    extend_entries(&mut ents, &rest);
+                }
+                Ok(ents)
+            }
+        }
+    }
+
+    /// Copies of the entries from `low` up to `high`: Compacted before the first entry, Unavailable if `high` is
+    /// before `low` or past the one after the last.
+    #[total]
+    pub fn slice(&self, low: u64, high: u64) -> Result<Vec<Entry>, Error>
+        ensures { result ≡ specs.slice self.now low high }
+    {
+        if high < low {
+            return Err(Error::Unavailable);
+        }
+        if low < self.first_index() {
+            return Err(Error::Compacted);
+        }
+        if self.last_index().saturating_add(1) < high {
+            return Err(Error::Unavailable);
+        }
+        if low == high {
+            return Ok(Vec::new());
+        }
+        let offset = self.unstable.offset;
+        if low < offset {
+            let stored = self.store.entries(low, if high < offset { high } else { offset });
+            return self.stored_part(low, high, stored);
+        }
+        Ok(self.unstable.slice(if low < offset { offset } else { low }, high))
+    }
+
+    /// Copies of the entries from `idx` to the last.
+    #[total]
+    pub fn entries(&self, idx: u64) -> Result<Vec<Entry>, Error>
+        ensures { result ≡ specs.entries self.now idx }
+    {
+        let last = self.last_index();
+        if last < idx {
+            return Ok(Vec::new());
+        }
+        self.slice(idx, last.saturating_add(1))
+    }
+
+    /// Whether a log whose last entry is at `last_index` with `term` is at least as new as this one.
+    #[total]
+    pub fn is_up_to_date(&self, last_index: u64, term: u64) -> bool
+        ensures { result ≡ specs.is_up_to_date self.now last_index term }
+    {
+        let last_term = self.last_term();
+        term > last_term || (term == last_term && last_index >= self.last_index())
+    }
+
+    /// The entries after `since_idx` that are committed and stored, if there are any.
+    #[total]
+    pub fn next_entries_since(&self, since_idx: u64) -> Option<Vec<Entry>>
+        ensures { result ≡ specs.next_entries_since self.now since_idx }
+    {
+        let after = since_idx.saturating_add(1);
+        let first = self.first_index();
+        let offset = if after < first { first } else { after };
+        let done = if self.committed < self.persisted { self.committed } else { self.persisted };
+        let high = done.saturating_add(1);
+        if offset < high {
+            match self.slice(offset, high) {
+                Ok(v) => return Some(v),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    #[total]
+    pub fn has_next_entries_since(&self, since_idx: u64) -> bool
+        ensures { result ≡ specs.has_next_entries_since self.now since_idx }
+    {
+        let after = since_idx.saturating_add(1);
+        let first = self.first_index();
+        let offset = if after < first { first } else { after };
+        let done = if self.committed < self.persisted { self.committed } else { self.persisted };
+        offset < done.saturating_add(1)
+    }
+
+    /// Commits up to `max_index` if that entry's term is `term`, and says whether it did.
+    #[total]
+    pub fn maybe_commit(&mut self, max_index: u64, term: u64) -> bool
+        ensures { (self.new, result) ≡ specs.maybe_commit self.old max_index term }
+    {
+        if max_index > self.committed && self.match_term(max_index, term) {
+            self.commit_to(max_index);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records that the storage holds the entries up to `index`, if its entry there has `term`.
+    #[total]
+    pub fn maybe_persist(&mut self, index: u64, term: u64) -> bool
+        ensures { (self.new, result) ≡ specs.maybe_persist self.old index term }
+    {
+        let stored = match self.store.term(index) {
+            Ok(t) => t == term,
+            Err(_) => false,
+        };
+        if index > self.persisted && index < self.unstable.offset && stored {
+            self.persisted = index;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The commit index and its term.
+    #[total]
+    pub fn commit_info(&self) -> (u64, u64)
+        ensures { result ≡ specs.commit_info self.now }
+    {
+        match self.term(self.committed) {
+            Ok(t) => (self.committed, t),
+            Err(_) => (self.committed, 0),
+        }
+    }
+}

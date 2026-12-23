@@ -1,0 +1,70 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.raft.crate.given use impl-Raft-send_append_aggressively-given, impl-Raft-bcast_append-given,
+    impl-Raft-bcast_heartbeat-given, impl-Raft-reset-given, impl-Raft-request_votes-given, persisted_upto-given,
+    impl-Raft-append_entry-given,
+    contains-given
+from Rattle.raft.specs use send_aggressively, send_append_aggressively, bcast_append_from, bcast_append,
+    bcast_heartbeat_from, bcast_heartbeat, reset_from, reset, request_votes_from, request_votes,
+    persisted_upto as persisted_upto_spec, contains as contains_spec, stamp
+from Rattle.log.specs use sadd, last_index
+from RattleGenerated.Prelude use ℕ, Bool, List, [], None, cond, false, length, ◌≡◌, ◌≤◌, ◌-◌, ◌+◌, ◌++◌, ◌<◌
+
+abbrev pub impl-Raft-send_append_aggressively {𝓁} : impl-Raft-send_append_aggressively-given {𝓁, _}
+impl-Raft-send_append_aggressively = record {
+  loop-fuel = λ now. send_aggressively now.self.old now.k now.fuel ≡ send_append_aggressively now.args.self.old now.args.k;
+  loop-fuel-measure = λ now. now.fuel;
+}
+
+abbrev pub impl-Raft-bcast_append {𝓁} : impl-Raft-bcast_append-given {𝓁, _}
+impl-Raft-bcast_append = record {
+  loop-k = λ now. (bcast_append_from now.self.old now.k (now.n - now.k) ≡ bcast_append now.args.self.old)
+                  × (now.k ≤ now.n) × (now.n ≡ length now.args.self.old.prs.progress);
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub impl-Raft-bcast_heartbeat {𝓁} : impl-Raft-bcast_heartbeat-given {𝓁, _}
+impl-Raft-bcast_heartbeat = record {
+  loop-k = λ now. (bcast_heartbeat_from now.self.old now.k (now.n - now.k) ≡ bcast_heartbeat now.args.self.old)
+                  × (now.k ≤ now.n) × (now.n ≡ length now.args.self.old.prs.progress);
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub impl-Raft-reset {𝓁} : impl-Raft-reset-given {𝓁, _}
+impl-Raft-reset = record {
+  loop-k = λ now. (reset_from now.self.old now.k (now.n - now.k) ≡ reset now.args.self.old now.args.term)
+                  × (now.k ≤ now.n) × (now.n ≡ length now.args.self.old.prs.progress);
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub impl-Raft-request_votes {𝓁} : impl-Raft-request_votes-given {𝓁, _}
+impl-Raft-request_votes = record {
+  loop-k = λ now. (request_votes_from now.self.old now.t now.term now.k (now.n - now.k)
+                   ≡ request_votes now.args.self.old now.args.t now.args.term)
+                  × (now.k ≤ now.n) × (now.n ≡ length now.args.self.old.prs.progress);
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub persisted_upto {𝓁} : persisted_upto-given {𝓁, _}
+persisted_upto = record {
+  loop-r = λ now. (cond now.stopped (now.rest ++ now.r-iterator, now.last)
+                     (persisted_upto_spec now.r-iterator now.number now.last)
+                   ≡ persisted_upto_spec now.records.now now.number None)
+                  × (now.stopped ≡ false → now.rest ≡ []);
+}
+
+abbrev pub contains {𝓁} : contains-given {𝓁, _}
+contains = record {
+  loop-y = λ now. contains_spec now.y-iterator now.x ≡ contains_spec now.ids.now now.x;
+}
+
+abbrev pub impl-Raft-append_entry {𝓁} : impl-Raft-append_entry-given {𝓁, _}
+impl-Raft-append_entry = record {
+  loop-e = λ now. (now.stamped ++ stamp now.self.old.term now.next now.e-iterator
+                   ≡ stamp now.args.self.old.term (sadd (last_index now.args.self.old.raft_log) 1) now.es.now)
+                  × (now.self.old ≡ now.args.self.old);
+}

@@ -1,0 +1,552 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- For one node, whatever messages and ticks come: its term never falls, and in one term it votes for one candidate
+-- at most. `tv r s` says that `s` may follow `r`: a higher term, or the same term with the vote that `r` had, if it
+-- had one. The last theorems say it of `step` and `tick`; the lemmas before them say it of each part.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, max, min, not, true,
+    ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌≡◌, ◌≤◌, ⊤, ◌∷◌
+from Rattle.log.specs use most, sadd, Entry, entries, term
+from Rattle.tracker.specs use progress_is_paused, Progress, maximal_committed_index, position,
+    progress_maybe_decr_to, progress_maybe_update, progress_update_committed, reset_votes, record_vote, tally_votes,
+    Tracker, quorum_recently_active
+from Rattle.log.specs use Log, maybe_commit, last_index, maybe_append, blank, commit_info, is_up_to_date
+from Rattle.log.types use Error
+from Rattle.raft.types use MessageType, StateRole
+from Rattle.raft.specs use Raft, Message, send, with_pr, maybe_send_append, send_append, send_aggressively,
+    send_append_aggressively, send_heartbeat, bcast_append_from, bcast_append, bcast_heartbeat_from, bcast_heartbeat,
+    committed_self, maybe_commit_raft, commit_apply, reset_one, reset_from, with_term, reset, become_follower,
+    become_candidate, become_pre_candidate, append_entry, replicate_self, become_leader, request_votes_from,
+    request_votes, won, poll_result, poll_as_candidate, campaign_election, poll_outcome, poll, campaign_pre, hup,
+    vote_granted, maybe_commit_by_vote, vote_rejected, can_vote, handle_vote, append_reply, handle_append_entries,
+    handle_heartbeat, after_update, after_reject, accept_at, handle_append_response_at, response_at,
+    handle_append_response, heartbeat_response_at, heartbeat_at, handle_heartbeat_response, check_quorum_active,
+    propose, leader_on, step_leader, candidate_on, step_candidate, follower_on, step_follower, by_role, body_on,
+    step_body, follow_higher, lower_term, step, tick_election, quorum_tick, beat_tick, tick_heartbeat, tick,
+    unsent, from_leader, is_pre_vote, is_vote, id_at, with_entries, voters, pr_at,
+    empty_or_err, vote_request, by_state, probe_if, next_probe, heartbeat_progress, new_message,
+    reset_randomized_election_timeout, is_follower, is_won, is_pre_candidate, is_leader, vote_resp_msg_type,
+    is_pre_vote_response
+from Rattle.raft.types use MsgHup, MsgBeat, MsgPropose, MsgAppend, MsgAppendResponse, MsgRequestVote,
+    MsgRequestVoteResponse, MsgHeartbeat, MsgHeartbeatResponse, MsgCheckQuorum, MsgRequestPreVote,
+    MsgRequestPreVoteResponse, Follower, Candidate, Leader, PreCandidate
+from Rattle.tracker.types use VoteResult, Won, Lost, Pending
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.Path use refl
+
+-- `s` has the term and the vote of `r`.
+abbrev pub same_tv : Raft → Raft → Bool
+same_tv r s = eqb s.term r.term && eqb s.vote r.vote
+
+-- `s` may follow `r`; a term that fits in 64 bits stays so.
+abbrev pub tv : Raft → Raft → Bool
+tv r s =
+  (ltb r.term s.term || (eqb s.term r.term && (eqb r.vote 0 || eqb s.vote r.vote)))
+  && (not (leb r.term most) || leb s.term most)
+
+-- Splits on a test and keeps its value.
+pub bool-cases : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+bool-cases true t f = t refl
+bool-cases false t f = f refl
+
+pub tv-same : (r s : Raft) → same_tv r s ≡ true → tv r s ≡ true
+tv-same r s h = grind
+
+pub tv-bound : (r s : Raft) → tv r s ≡ true → r.term ≤ most → s.term ≤ most
+tv-bound r s h le = grind
+
+pub tv-trans : (r s u : Raft) → tv r s ≡ true → tv s u ≡ true → tv r u ≡ true
+tv-trans r s u a b = grind
+
+pub same-trans : (r s u : Raft) → same_tv r s ≡ true → same_tv s u ≡ true → same_tv r u ≡ true
+same-trans r s u a b = grind
+
+-- ---- Parts that keep the term and the vote
+
+pub send-same : (r : Raft) (m : Message) → same_tv r (send r m) ≡ true
+send-same r m = grind
+
+pub same-refl : (r : Raft) → same_tv r r ≡ true
+same-refl r = grind
+
+pub with_entries-same : (r : Raft) (k : ℕ) (a : Result ℕ Error) (b : Result (List Entry) Error) →
+  same_tv r (with_entries r k a b).0 ≡ true
+with_entries-same r k (Ok t) (Ok es) = grind
+with_entries-same r k (Ok t) (Err e) = grind
+with_entries-same r k (Err e) b = grind
+
+pub pick-same : (r : Raft) (c1 c2 : Bool) (x : Raft × Bool) → same_tv r x.0 ≡ true →
+  same_tv r (cond c1 (r, false) (cond c2 (r, false) x)).0 ≡ true
+pick-same r true c2 x h = same-refl r
+pick-same r false true x h = same-refl r
+pick-same r false false x h = h
+
+pub maybe_send_append-same : (r : Raft) (k : ℕ) (b : Bool) → same_tv r (maybe_send_append r k b).0 ≡ true
+maybe_send_append-same r k b =
+  pick-same r (leb (voters r) k || progress_is_paused (pr_at r k))
+    (not b && empty_or_err (entries r.raft_log (pr_at r k).next_idx))
+    (with_entries r k (term r.raft_log ((pr_at r k).next_idx - 1)) (entries r.raft_log (pr_at r k).next_idx))
+    (with_entries-same r k (term r.raft_log ((pr_at r k).next_idx - 1)) (entries r.raft_log (pr_at r k).next_idx))
+
+pub cond-same : (r : Raft) (c : Bool) (a b : Raft) → same_tv r a ≡ true → same_tv r b ≡ true →
+  same_tv r (cond c a b) ≡ true
+cond-same r true a b x y = x
+cond-same r false a b x y = y
+
+pub send_append-same : (r : Raft) (k : ℕ) → same_tv r (send_append r k) ≡ true
+send_append-same r k = maybe_send_append-same r k true
+
+pub send_aggressively-same : (r : Raft) (k f : ℕ) → same_tv r (send_aggressively r k f) ≡ true
+send_aggressively-same r k zero = same-refl r
+send_aggressively-same r k (suc f) =
+  let s : Raft = (maybe_send_append r k false).0 in
+  cond-same r (maybe_send_append r k false).1 (send_aggressively s k f) s
+    (same-trans r s (send_aggressively s k f) (maybe_send_append-same r k false) (send_aggressively-same s k f))
+    (maybe_send_append-same r k false)
+
+pub send_heartbeat-same : (r : Raft) (k : ℕ) → same_tv r (send_heartbeat r k) ≡ true
+send_heartbeat-same r k = grind
+
+pub bcast_append_from-same : (r : Raft) (k f : ℕ) → same_tv r (bcast_append_from r k f) ≡ true
+bcast_append_from-same r k zero = same-refl r
+bcast_append_from-same r k (suc f) =
+  let s : Raft = cond (eqb (id_at r k) r.id) r (send_append r k) in
+  same-trans r s (bcast_append_from s (k + 1) f)
+    (cond-same r (eqb (id_at r k) r.id) r (send_append r k) (same-refl r) (send_append-same r k))
+    (bcast_append_from-same s (k + 1) f)
+
+pub cond-tv : (r : Raft) (c : Bool) (a b : Raft) → tv r a ≡ true → tv r b ≡ true → tv r (cond c a b) ≡ true
+cond-tv r true a b x y = x
+cond-tv r false a b x y = y
+
+pub bcast_append-same : (r : Raft) → same_tv r (bcast_append r) ≡ true
+bcast_append-same r = bcast_append_from-same r 0 (voters r)
+
+pub bcast_heartbeat_from-same : (r : Raft) (k f : ℕ) → same_tv r (bcast_heartbeat_from r k f) ≡ true
+bcast_heartbeat_from-same r k zero = grind
+bcast_heartbeat_from-same r k (suc f) =
+  let s : Raft = cond (eqb (id_at r k) r.id) r (send_heartbeat r k) in
+  grind (send_heartbeat-same r k, bcast_heartbeat_from-same s (k + 1) f,
+         same-trans r s (bcast_heartbeat_from s (k + 1) f))
+
+pub bcast_heartbeat-same : (r : Raft) → same_tv r (bcast_heartbeat r) ≡ true
+bcast_heartbeat-same r = bcast_heartbeat_from-same r 0 (voters r)
+
+pub committed_self-same : (r : Raft) (at : Option ℕ) → same_tv r (committed_self r at) ≡ true
+committed_self-same r None = same-refl r
+committed_self-same r (Some k) = grind
+
+pub maybe_commit_raft-same : (r : Raft) → same_tv r (maybe_commit_raft r).0 ≡ true
+maybe_commit_raft-same r =
+  let l : Log = (maybe_commit r.raft_log (maximal_committed_index r.prs) r.term).0 in
+  let r1 : Raft = record r { raft_log = l } in
+  grind (committed_self-same r1 (position r.prs r.id), same-refl r, same-trans r r1 (committed_self r1 (position r.prs r.id)))
+
+pub reset_one-same : (r : Raft) (k : ℕ) → same_tv r (reset_one r k) ≡ true
+reset_one-same r k = grind
+
+pub reset_from-same : (r : Raft) (k f : ℕ) → same_tv r (reset_from r k f) ≡ true
+reset_from-same r k zero = same-refl r
+reset_from-same r k (suc f) =
+  same-trans r (reset_one r k) (reset_from (reset_one r k) (k + 1) f) (reset_one-same r k)
+    (reset_from-same (reset_one r k) (k + 1) f)
+
+pub request_votes_from-same : (r : Raft) (t : MessageType) (term k f : ℕ) →
+  same_tv r (request_votes_from r t term k f) ≡ true
+request_votes_from-same r t term k zero = same-refl r
+request_votes_from-same r t term k (suc f) =
+  let s : Raft = cond (eqb (id_at r k) r.id) r (send r (vote_request r t term (id_at r k))) in
+  same-trans r s (request_votes_from s t term (k + 1) f)
+    (cond-same r (eqb (id_at r k) r.id) r (send r (vote_request r t term (id_at r k))) (same-refl r)
+       (send-same r (vote_request r t term (id_at r k))))
+    (request_votes_from-same s t term (k + 1) f)
+
+pub request_votes-same : (r : Raft) (t : MessageType) (term : ℕ) → same_tv r (request_votes r t term) ≡ true
+request_votes-same r t term = request_votes_from-same r t term 0 (voters r)
+
+pub append_entry-same : (r : Raft) (es : List Entry) → same_tv r (append_entry r es) ≡ true
+append_entry-same r es = grind
+
+pub replicate_self-same : (r : Raft) (at : Option ℕ) → same_tv r (replicate_self r at) ≡ true
+replicate_self-same r None = same-refl r
+replicate_self-same r (Some k) = grind
+
+pub with_pr-same : (r : Raft) (k : ℕ) (p : Progress) → same_tv r (with_pr r k p) ≡ true
+with_pr-same r k p = grind
+
+pub after_update-same : (r : Raft) (k : ℕ) (m : Message) (b : Bool) → same_tv r (after_update r k m b) ≡ true
+after_update-same r k m b =
+  let r1 : Raft = with_pr r k (by_state (pr_at r k).state (pr_at r k) m.index) in
+  let r2 : Raft × Bool = maybe_commit_raft r1 in
+  let r3 : Raft = cond r2.1 (bcast_append r2.0) (cond b (send_append r2.0 k) r2.0) in
+  let e1 : same_tv r r1 ≡ true = with_pr-same r k (by_state (pr_at r k).state (pr_at r k) m.index) in
+  let e2 : same_tv r r2.0 ≡ true = same-trans r r1 r2.0 e1 (maybe_commit_raft-same r1) in
+  let e3 : same_tv r r3 ≡ true =
+    cond-same r r2.1 (bcast_append r2.0) (cond b (send_append r2.0 k) r2.0)
+      (same-trans r r2.0 (bcast_append r2.0) e2 (bcast_append-same r2.0))
+      (cond-same r b (send_append r2.0 k) r2.0 (same-trans r r2.0 (send_append r2.0 k) e2 (send_append-same r2.0 k)) e2) in
+  cond-same r (leb (voters r) k) r (send_append_aggressively r3 k) (same-refl r)
+    (same-trans r r3 (send_append_aggressively r3 k) e3 (send_aggressively-same r3 k 4))
+
+pub after_reject-same : (r : Raft) (k : ℕ) (m : Message) (h : ℕ) → same_tv r (after_reject r k m h) ≡ true
+after_reject-same r k m h =
+  let d : Progress × Bool = progress_maybe_decr_to (pr_at r k) m.index h in
+  let r1 : Raft = with_pr r k (probe_if d.0) in
+  cond-same r (leb (voters r) k) r (cond d.1 (send_append r1 k) r) (same-refl r)
+    (cond-same r d.1 (send_append r1 k) r (same-trans r r1 (send_append r1 k) (with_pr-same r k (probe_if d.0))
+       (send_append-same r1 k)) (same-refl r))
+
+pub accept_at-same : (r : Raft) (k : ℕ) (m : Message) (p : Progress) → same_tv r (accept_at r k m p) ≡ true
+accept_at-same r k m p =
+  let u : Progress × Bool = progress_maybe_update p m.index in
+  cond-same r u.1 (after_update (with_pr r k u.0) k m (progress_is_paused p)) (with_pr r k u.0)
+    (same-trans r (with_pr r k u.0) (after_update (with_pr r k u.0) k m (progress_is_paused p)) (with_pr-same r k u.0)
+       (after_update-same (with_pr r k u.0) k m (progress_is_paused p)))
+    (with_pr-same r k u.0)
+
+pub handle_append_response_at-same : (r : Raft) (k : ℕ) (m : Message) →
+  same_tv r (handle_append_response_at r k m) ≡ true
+handle_append_response_at-same r k m =
+  let p1 : Progress = progress_update_committed (record (pr_at r k) { recent_active = true }) m.commit in
+  cond-same r (leb (voters r) k) r (cond m.reject (after_reject (with_pr r k p1) k m (next_probe r m)) (accept_at r k m p1))
+    (same-refl r)
+    (cond-same r m.reject (after_reject (with_pr r k p1) k m (next_probe r m)) (accept_at r k m p1)
+       (same-trans r (with_pr r k p1) (after_reject (with_pr r k p1) k m (next_probe r m)) (with_pr-same r k p1)
+          (after_reject-same (with_pr r k p1) k m (next_probe r m)))
+       (accept_at-same r k m p1))
+
+pub response_at-same : (r : Raft) (m : Message) (at : Option ℕ) → same_tv r (response_at r m at) ≡ true
+response_at-same r m None = same-refl r
+response_at-same r m (Some k) =
+  cond-same r (leb (voters r) k) r (handle_append_response_at r k m) (same-refl r) (handle_append_response_at-same r k m)
+
+pub handle_append_response-same : (r : Raft) (m : Message) → same_tv r (handle_append_response r m) ≡ true
+handle_append_response-same r m = response_at-same r m (position r.prs m.from)
+
+pub heartbeat_response_at-same : (r : Raft) (k : ℕ) (m : Message) → same_tv r (heartbeat_response_at r k m) ≡ true
+heartbeat_response_at-same r k m =
+  let r1 : Raft = with_pr r k (heartbeat_progress (pr_at r k) m.commit) in
+  cond-same r (leb (voters r) k) r (cond (ltb (pr_at r1 k).matched (last_index r1.raft_log)) (send_append r1 k) r1)
+    (same-refl r)
+    (cond-same r (ltb (pr_at r1 k).matched (last_index r1.raft_log)) (send_append r1 k) r1
+       (same-trans r r1 (send_append r1 k) (with_pr-same r k (heartbeat_progress (pr_at r k) m.commit))
+          (send_append-same r1 k))
+       (with_pr-same r k (heartbeat_progress (pr_at r k) m.commit)))
+
+pub heartbeat_at-same : (r : Raft) (m : Message) (at : Option ℕ) → same_tv r (heartbeat_at r m at) ≡ true
+heartbeat_at-same r m None = same-refl r
+heartbeat_at-same r m (Some k) =
+  cond-same r (leb (voters r) k) r (heartbeat_response_at r k m) (same-refl r) (heartbeat_response_at-same r k m)
+
+pub handle_heartbeat_response-same : (r : Raft) (m : Message) → same_tv r (handle_heartbeat_response r m) ≡ true
+handle_heartbeat_response-same r m = heartbeat_at-same r m (position r.prs m.from)
+
+pub maybe_commit_by_vote-same : (r : Raft) (m : Message) → same_tv r (maybe_commit_by_vote r m) ≡ true
+maybe_commit_by_vote-same r m = grind
+
+pub append_reply-same : (r : Raft) (m : Message) (x : Log × Option (ℕ × ℕ)) → same_tv r (append_reply r m x) ≡ true
+append_reply-same r m (l, Some p) = grind
+append_reply-same r m (l, None) = grind
+
+pub handle_append_entries-same : (r : Raft) (m : Message) → same_tv r (handle_append_entries r m) ≡ true
+handle_append_entries-same r m =
+  cond-same r (ltb m.index r.raft_log.committed)
+    (send r (record (new_message m.from MsgAppendResponse) {
+       index = r.raft_log.committed; commit = r.raft_log.committed }))
+    (append_reply r m (maybe_append r.raft_log m.index m.log_term m.commit m.entries))
+    (send-same r (record (new_message m.from MsgAppendResponse) {
+       index = r.raft_log.committed; commit = r.raft_log.committed }))
+    (append_reply-same r m (maybe_append r.raft_log m.index m.log_term m.commit m.entries))
+
+pub handle_heartbeat-same : (r : Raft) (m : Message) → same_tv r (handle_heartbeat r m) ≡ true
+handle_heartbeat-same r m = grind
+
+pub lower_term-same : (r : Raft) (m : Message) → same_tv r (lower_term r m) ≡ true
+lower_term-same r m = grind
+
+pub propose-same : (r : Raft) (m : Message) → same_tv r (propose r m).0 ≡ true
+propose-same r m =
+  grind (same-trans r (append_entry r m.entries) (bcast_append (append_entry r m.entries))
+           (append_entry-same r m.entries) (bcast_append-same (append_entry r m.entries)), same-refl r)
+
+-- ---- Parts that change the term or the vote
+
+pub with_term-tv : (r : Raft) (t : ℕ) → r.term ≤ t → t ≤ most → tv r (with_term r t) ≡ true
+with_term-tv r t le tm = grind
+
+pub reset-tv : (r : Raft) (t : ℕ) → r.term ≤ t → t ≤ most → tv r (reset r t) ≡ true
+reset-tv r t le tm =
+  let r1 : Raft = reset_randomized_election_timeout (with_term r t) in
+  let r2 : Raft = record r1 { leader_id = 0; election_elapsed = 0; heartbeat_elapsed = 0; prs = reset_votes r1.prs } in
+  let a : tv r r2 ≡ true = grind (with_term-tv r t le tm) in
+  tv-trans r r2 (reset_from r2 0 (voters r2)) a (tv-same r2 (reset_from r2 0 (voters r2)) (reset_from-same r2 0 (voters r2)))
+
+pub reset-same : (r : Raft) → same_tv r (reset r r.term) ≡ true
+reset-same r =
+  let r1 : Raft = reset_randomized_election_timeout (with_term r r.term) in
+  let r2 : Raft = record r1 { leader_id = 0; election_elapsed = 0; heartbeat_elapsed = 0; prs = reset_votes r1.prs } in
+  let a : same_tv r r2 ≡ true = grind in
+  same-trans r r2 (reset_from r2 0 (voters r2)) a (reset_from-same r2 0 (voters r2))
+
+pub become_follower-tv : (r : Raft) (t l : ℕ) → r.term ≤ t → t ≤ most → tv r (become_follower r t l) ≡ true
+become_follower-tv r t l le tm = grind (reset-tv r t le tm)
+
+pub become_follower-same : (r : Raft) (l : ℕ) → same_tv r (become_follower r r.term l) ≡ true
+become_follower-same r l = grind (reset-same r)
+
+pub reset-term : (r : Raft) (t : ℕ) → (reset r t).term ≡ t
+reset-term r t =
+  let r1 : Raft = reset_randomized_election_timeout (with_term r t) in
+  let r2 : Raft = record r1 { leader_id = 0; election_elapsed = 0; heartbeat_elapsed = 0; prs = reset_votes r1.prs } in
+  let a : r2.term ≡ t = grind in
+  grind (reset_from-same r2 0 (voters r2))
+
+pub become_candidate-tv : (r : Raft) → r.term < most → tv r (become_candidate r) ≡ true
+become_candidate-tv r lt = grind (reset-term r (sadd r.term 1), same-refl r)
+
+pub become_pre_candidate-same : (r : Raft) → same_tv r (become_pre_candidate r) ≡ true
+become_pre_candidate-same r = grind
+
+pub become_leader-same : (r : Raft) → same_tv r (become_leader r) ≡ true
+become_leader-same r =
+  let r1 : Raft = record (reset r r.term) { leader_id = r.id; state = Leader } in
+  let a : same_tv r r1 ≡ true = grind (reset-same r) in
+  let b : same_tv r (replicate_self r1 (position r1.prs r1.id)) ≡ true =
+    same-trans r r1 (replicate_self r1 (position r1.prs r1.id)) a (replicate_self-same r1 (position r1.prs r1.id)) in
+  cond-same r (is_follower r.state) r (append_entry (replicate_self r1 (position r1.prs r1.id)) [ blank ]) (same-refl r)
+    (same-trans r (replicate_self r1 (position r1.prs r1.id))
+       (append_entry (replicate_self r1 (position r1.prs r1.id)) [ blank ]) b
+       (append_entry-same (replicate_self r1 (position r1.prs r1.id)) [ blank ]))
+
+pub won-same : (r : Raft) → same_tv r (won r) ≡ true
+won-same r = same-trans r (become_leader r) (bcast_append (become_leader r)) (become_leader-same r)
+  (bcast_append-same (become_leader r))
+
+pub tv-refl : (r : Raft) → tv r r ≡ true
+tv-refl r = tv-same r r (same-refl r)
+
+pub poll_result-tv : (r : Raft) (v : VoteResult) → tv r (poll_result r v) ≡ true
+poll_result-tv r Won = tv-same r (won r) (won-same r)
+poll_result-tv r Lost = tv-same r (become_follower r r.term 0) (become_follower-same r 0)
+poll_result-tv r Pending = tv-refl r
+
+pub poll_as_candidate-tv : (r : Raft) (from : ℕ) (v : Bool) → tv r (poll_as_candidate r from v).0 ≡ true
+poll_as_candidate-tv r from v =
+  let r1 : Raft = record r { prs = record_vote r.prs from v } in
+  tv-trans r r1 (poll_result r1 (tally_votes r1.prs)) (grind) (poll_result-tv r1 (tally_votes r1.prs))
+
+pub campaign_election-tv : (r : Raft) → r.term ≤ most → tv r (campaign_election r) ≡ true
+campaign_election-tv r le =
+  let r1 : Raft = become_candidate r in
+  let pac : Raft × VoteResult = poll_as_candidate r1 r1.id true in
+  let x : Raft = cond (is_won pac.1) pac.0 (request_votes pac.0 MsgRequestVote r1.term) in
+  let go : (eqb r.term most ≡ false) → tv r x ≡ true = λ ne.
+    let a : tv r r1 ≡ true = become_candidate-tv r (grind) in
+    let b : tv r pac.0 ≡ true = tv-trans r r1 pac.0 a (poll_as_candidate-tv r1 r1.id true) in
+    cond-tv r (is_won pac.1) pac.0 (request_votes pac.0 MsgRequestVote r1.term) b
+      (tv-trans r pac.0 (request_votes pac.0 MsgRequestVote r1.term) b
+         (tv-same pac.0 (request_votes pac.0 MsgRequestVote r1.term) (request_votes-same pac.0 MsgRequestVote r1.term))) in
+  bool-cases (eqb r.term most) (λ e. grind (tv-refl r)) (λ ne. grind (go ne))
+
+pub poll_outcome-tv : (r : Raft) (v : VoteResult) → r.term ≤ most → tv r (poll_outcome r v) ≡ true
+poll_outcome-tv r Won le =
+  cond-tv r (is_pre_candidate r.state) (campaign_election r) (won r) (campaign_election-tv r le) (tv-same r (won r) (won-same r))
+poll_outcome-tv r Lost le = tv-same r (become_follower r r.term 0) (become_follower-same r 0)
+poll_outcome-tv r Pending le = tv-refl r
+
+pub poll-tv : (r : Raft) (from : ℕ) (v : Bool) → r.term ≤ most → tv r (poll r from v).0 ≡ true
+poll-tv r from v le =
+  let r1 : Raft = record r { prs = record_vote r.prs from v } in
+  tv-trans r r1 (poll_outcome r1 (tally_votes r1.prs)) (grind) (poll_outcome-tv r1 (tally_votes r1.prs) le)
+
+pub campaign_pre-tv : (r : Raft) → r.term ≤ most → tv r (campaign_pre r) ≡ true
+campaign_pre-tv r le =
+  let r1 : Raft = become_pre_candidate r in
+  let a : same_tv r r1 ≡ true = become_pre_candidate-same r in
+  let le1 : r1.term ≤ most = grind in
+  let b : tv r (poll r1 r1.id true).0 ≡ true = tv-trans r r1 (poll r1 r1.id true).0 (tv-same r r1 a) (poll-tv r1 r1.id true le1) in
+  cond-tv r (is_won (poll r1 r1.id true).1) (poll r1 r1.id true).0
+    (request_votes (poll r1 r1.id true).0 MsgRequestPreVote (sadd r1.term 1)) b
+    (tv-trans r (poll r1 r1.id true).0 (request_votes (poll r1 r1.id true).0 MsgRequestPreVote (sadd r1.term 1)) b
+       (tv-same (poll r1 r1.id true).0 (request_votes (poll r1 r1.id true).0 MsgRequestPreVote (sadd r1.term 1))
+          (request_votes-same (poll r1 r1.id true).0 MsgRequestPreVote (sadd r1.term 1))))
+
+pub hup-tv : (r : Raft) → r.term ≤ most → tv r (hup r) ≡ true
+hup-tv r le =
+  cond-tv r (is_leader r.state || eqb r.term most) r (cond r.pre_vote (campaign_pre r) (campaign_election r)) (tv-refl r)
+    (cond-tv r r.pre_vote (campaign_pre r) (campaign_election r) (campaign_pre-tv r le) (campaign_election-tv r le))
+
+pub vote_granted-tv : (r : Raft) (m : Message) → can_vote r m ≡ true → tv r (vote_granted r m) ≡ true
+vote_granted-tv r m h = grind
+
+pub vote_rejected-same : (r : Raft) (m : Message) → same_tv r (vote_rejected r m) ≡ true
+vote_rejected-same r m =
+  let s : Raft = send r (record (new_message m.from (vote_resp_msg_type m.msg_type)) {
+       reject = true; term = r.term; commit = (commit_info r.raft_log).0; commit_term = (commit_info r.raft_log).1 }) in
+  same-trans r s (maybe_commit_by_vote s m) (grind) (maybe_commit_by_vote-same s m)
+
+pub handle_vote-tv : (r : Raft) (m : Message) → tv r (handle_vote r m) ≡ true
+handle_vote-tv r m =
+  bool-cases (can_vote r m && is_up_to_date r.raft_log m.index m.log_term)
+    (λ yes. grind (vote_granted-tv r m (grind)))
+    (λ no. grind (tv-same r (vote_rejected r m) (vote_rejected-same r m)))
+
+pub check_quorum_active-tv : (r : Raft) → tv r (check_quorum_active r) ≡ true
+check_quorum_active-tv r =
+  let q : Tracker × Bool = quorum_recently_active r.prs r.id in
+  let r1 : Raft = record r { prs = q.0 } in
+  cond-tv r q.1 r1 (become_follower r1 r.term 0) (grind)
+    (tv-trans r r1 (become_follower r1 r.term 0) (grind) (tv-same r1 (become_follower r1 r.term 0) (become_follower-same r1 0)))
+
+pub leader_on-tv : (t : MessageType) (r : Raft) (m : Message) → tv r (leader_on t r m).0 ≡ true
+leader_on-tv MsgBeat r m = tv-same r (bcast_heartbeat r) (bcast_heartbeat-same r)
+leader_on-tv MsgCheckQuorum r m = check_quorum_active-tv r
+leader_on-tv MsgPropose r m = tv-same r (propose r m).0 (propose-same r m)
+leader_on-tv MsgAppendResponse r m = tv-same r (handle_append_response r m) (handle_append_response-same r m)
+leader_on-tv MsgHeartbeatResponse r m = tv-same r (handle_heartbeat_response r m) (handle_heartbeat_response-same r m)
+leader_on-tv MsgHup r m = tv-refl r
+leader_on-tv MsgAppend r m = tv-refl r
+leader_on-tv MsgRequestVote r m = tv-refl r
+leader_on-tv MsgRequestVoteResponse r m = tv-refl r
+leader_on-tv MsgHeartbeat r m = tv-refl r
+leader_on-tv MsgRequestPreVote r m = tv-refl r
+leader_on-tv MsgRequestPreVoteResponse r m = tv-refl r
+
+-- What a step needs of a message: a leader's message comes with a term at least that of the node.
+abbrev pub fits : Raft → Message → Bool
+fits r m = leb r.term m.term || not (from_leader m.msg_type)
+
+pub candidate_on-tv : (t : MessageType) (r : Raft) (m : Message) → r.term ≤ most → m.term ≤ most →
+  leb r.term m.term || not (from_leader t) ≡ true →
+  tv r (candidate_on t r m).0 ≡ true
+candidate_on-tv MsgPropose r m le lem h = tv-refl r
+candidate_on-tv MsgAppend r m le lem h =
+  tv-trans r (become_follower r m.term m.from) (handle_append_entries (become_follower r m.term m.from) m)
+    (become_follower-tv r m.term m.from (grind) lem)
+    (tv-same (become_follower r m.term m.from) (handle_append_entries (become_follower r m.term m.from) m)
+       (handle_append_entries-same (become_follower r m.term m.from) m))
+candidate_on-tv MsgHeartbeat r m le lem h =
+  tv-trans r (become_follower r m.term m.from) (handle_heartbeat (become_follower r m.term m.from) m)
+    (become_follower-tv r m.term m.from (grind) lem)
+    (tv-same (become_follower r m.term m.from) (handle_heartbeat (become_follower r m.term m.from) m)
+       (handle_heartbeat-same (become_follower r m.term m.from) m))
+candidate_on-tv MsgRequestPreVoteResponse r m le lem h =
+  let p : Raft = (poll r m.from (not m.reject)).0 in
+  cond-tv r (is_pre_candidate r.state) (maybe_commit_by_vote p m) r
+    (tv-trans r p (maybe_commit_by_vote p m) (poll-tv r m.from (not m.reject) le)
+       (tv-same p (maybe_commit_by_vote p m) (maybe_commit_by_vote-same p m)))
+    (tv-refl r)
+candidate_on-tv MsgRequestVoteResponse r m le lem h =
+  let p : Raft = (poll r m.from (not m.reject)).0 in
+  cond-tv r (is_pre_candidate r.state) r (maybe_commit_by_vote p m) (tv-refl r)
+    (tv-trans r p (maybe_commit_by_vote p m) (poll-tv r m.from (not m.reject) le)
+       (tv-same p (maybe_commit_by_vote p m) (maybe_commit_by_vote-same p m)))
+candidate_on-tv MsgHup r m le lem h = tv-refl r
+candidate_on-tv MsgBeat r m le lem h = tv-refl r
+candidate_on-tv MsgAppendResponse r m le lem h = tv-refl r
+candidate_on-tv MsgRequestVote r m le lem h = tv-refl r
+candidate_on-tv MsgHeartbeatResponse r m le lem h = tv-refl r
+candidate_on-tv MsgCheckQuorum r m le lem h = tv-refl r
+candidate_on-tv MsgRequestPreVote r m le lem h = tv-refl r
+
+pub follower_on-tv : (t : MessageType) (r : Raft) (m : Message) → tv r (follower_on t r m).0 ≡ true
+follower_on-tv MsgPropose r m = grind (tv-refl r, tv-same r (send r (record m { to = r.leader_id })) (send-same r (record m { to = r.leader_id })))
+follower_on-tv MsgAppend r m =
+  let r1 : Raft = record r { election_elapsed = 0; leader_id = m.from } in
+  tv-trans r r1 (handle_append_entries r1 m) (grind) (tv-same r1 (handle_append_entries r1 m) (handle_append_entries-same r1 m))
+follower_on-tv MsgHeartbeat r m =
+  let r1 : Raft = record r { election_elapsed = 0; leader_id = m.from } in
+  tv-trans r r1 (handle_heartbeat r1 m) (grind) (tv-same r1 (handle_heartbeat r1 m) (handle_heartbeat-same r1 m))
+follower_on-tv MsgHup r m = tv-refl r
+follower_on-tv MsgBeat r m = tv-refl r
+follower_on-tv MsgAppendResponse r m = tv-refl r
+follower_on-tv MsgRequestVote r m = tv-refl r
+follower_on-tv MsgRequestVoteResponse r m = tv-refl r
+follower_on-tv MsgHeartbeatResponse r m = tv-refl r
+follower_on-tv MsgCheckQuorum r m = tv-refl r
+follower_on-tv MsgRequestPreVote r m = tv-refl r
+follower_on-tv MsgRequestPreVoteResponse r m = tv-refl r
+
+pub by_role-tv : (s : StateRole) (r : Raft) (m : Message) → r.term ≤ most → m.term ≤ most → fits r m ≡ true → tv r (by_role s r m).0 ≡ true
+by_role-tv Leader r m le lem h = leader_on-tv m.msg_type r m
+by_role-tv Follower r m le lem h = follower_on-tv m.msg_type r m
+by_role-tv Candidate r m le lem h = candidate_on-tv m.msg_type r m le lem h
+by_role-tv PreCandidate r m le lem h = candidate_on-tv m.msg_type r m le lem h
+
+pub body_on-tv : (t : MessageType) (r : Raft) (m : Message) → r.term ≤ most → m.term ≤ most → fits r m ≡ true →
+  tv r (body_on t r m).0 ≡ true
+body_on-tv MsgHup r m le lem h = hup-tv r le
+body_on-tv MsgRequestVote r m le lem h = handle_vote-tv r m
+body_on-tv MsgRequestPreVote r m le lem h = handle_vote-tv r m
+body_on-tv MsgBeat r m le lem h = by_role-tv r.state r m le lem h
+body_on-tv MsgPropose r m le lem h = by_role-tv r.state r m le lem h
+body_on-tv MsgAppend r m le lem h = by_role-tv r.state r m le lem h
+body_on-tv MsgAppendResponse r m le lem h = by_role-tv r.state r m le lem h
+body_on-tv MsgRequestVoteResponse r m le lem h = by_role-tv r.state r m le lem h
+body_on-tv MsgHeartbeat r m le lem h = by_role-tv r.state r m le lem h
+body_on-tv MsgHeartbeatResponse r m le lem h = by_role-tv r.state r m le lem h
+body_on-tv MsgCheckQuorum r m le lem h = by_role-tv r.state r m le lem h
+body_on-tv MsgRequestPreVoteResponse r m le lem h = by_role-tv r.state r m le lem h
+
+pub step_body-tv : (r : Raft) (m : Message) → r.term ≤ most → m.term ≤ most → fits r m ≡ true →
+  tv r (step_body r m).0 ≡ true
+step_body-tv r m le lem h = body_on-tv m.msg_type r m le lem h
+
+-- A message without a term that a step takes is not a leader's.
+pub quiet-fits : (r : Raft) (m : Message) → unsent m ≡ false → m.term ≡ 0 → fits r m ≡ true
+quiet-fits r m u z = grind
+
+pub follow_higher-tv : (r : Raft) (m : Message) → r.term < m.term → m.term ≤ most →
+  (tv r (follow_higher r m) ≡ true) × ((follow_higher r m).term ≤ most) × (fits (follow_higher r m) m ≡ true)
+follow_higher-tv r m lt le =
+  let l : ℕ = cond (from_leader m.msg_type) m.from 0 in
+  bool-cases (is_pre_vote m.msg_type || (is_pre_vote_response m.msg_type && not m.reject))
+    (λ y. grind (tv-refl r))
+    (λ n. grind (become_follower-tv r m.term l (omega) le, reset-term r m.term))
+
+-- The term never falls, and in one term the node votes for one candidate at most.
+pub step-tv : (r : Raft) (m : Message) → r.term ≤ most → m.term ≤ most → tv r (step r m).0 ≡ true
+step-tv r m le lem =
+  bool-cases (unsent m) (λ u. grind (tv-refl r)) (λ u.
+  bool-cases (eqb m.term 0) (λ z. grind (step_body-tv r m le lem (quiet-fits r m u (grind)))) (λ nz.
+  bool-cases (ltb r.term m.term)
+    (λ hi.
+      let f : (tv r (follow_higher r m) ≡ true) × ((follow_higher r m).term ≤ most) × (fits (follow_higher r m) m ≡ true) =
+        follow_higher-tv r m (grind) lem in
+      let s : Raft = follow_higher r m in
+      grind (tv-refl r, tv-trans r s (step_body s m).0 f.0 (step_body-tv s m f.1 lem f.2)))
+    (λ nhi.
+      bool-cases (ltb m.term r.term)
+        (λ lo. grind (tv-same r (lower_term r m) (lower_term-same r m)))
+        (λ eq. grind (step_body-tv r m le lem (grind))))))
+
+pub tick_election-tv : (r : Raft) → r.term ≤ most → tv r (tick_election r).0 ≡ true
+tick_election-tv r le =
+  let r1 : Raft = record r { election_elapsed = sadd r.election_elapsed 1 } in
+  let r2 : Raft = record r1 { election_elapsed = 0 } in
+  let m : Message = record (new_message 0 MsgHup) { from = r.id } in
+  grind (tv-refl r, tv-trans r r2 (step r2 m).0 (grind) (step-tv r2 m (grind) (grind)))
+
+pub quorum_tick-tv : (r : Raft) → r.term ≤ most → tv r (quorum_tick r).0 ≡ true
+quorum_tick-tv r le =
+  let r1 : Raft = record r { election_elapsed = 0 } in
+  let m : Message = record (new_message 0 MsgCheckQuorum) { from = r.id } in
+  grind (tv-refl r, tv-trans r r1 (step r1 m).0 (grind) (step-tv r1 m (grind) (grind)))
+
+pub beat_tick-tv : (r : Raft) → r.term ≤ most → tv r (beat_tick r).0 ≡ true
+beat_tick-tv r le =
+  let r1 : Raft = record r { heartbeat_elapsed = 0 } in
+  let m : Message = record (new_message 0 MsgBeat) { from = r.id } in
+  grind (tv-refl r, tv-trans r r1 (step r1 m).0 (grind) (step-tv r1 m (grind) (grind)))
+
+pub tick-tv : (r : Raft) → r.term ≤ most → tv r (tick r).0 ≡ true
+tick-tv r le =
+  let r1 : Raft = record r { heartbeat_elapsed = sadd r.heartbeat_elapsed 1; election_elapsed = sadd r.election_elapsed 1 } in
+  let q : Raft = (quorum_tick r1).0 in
+  let a : tv r r1 ≡ true = grind in
+  let b : tv r q ≡ true = tv-trans r r1 q a (quorum_tick-tv r1 (grind)) in
+  let c : tv r (beat_tick q).0 ≡ true = tv-trans r q (beat_tick q).0 b (beat_tick-tv q (tv-bound r q b le)) in
+  grind (tick_election-tv r le, c)

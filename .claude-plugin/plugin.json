@@ -1,0 +1,12 @@
+{
+  "name": "raft-rattle",
+  "version": "0.1.0",
+  "description": "Use raft-rattle, the consensus core of TiKV's raft crate for Rattle: RawNode with elections, pre-vote, log replication and commit over MemStorage, each function proved to follow its definition, with theorems about the term, vote, commit index and log of one node.",
+  "author": {
+    "name": "jiayaoqijia",
+    "url": "https://github.com/jiayaoqijia"
+  },
+  "license": "GPL-3.0-only",
+  "homepage": "https://github.com/jiayaoqijia/raft-rattle",
+  "repository": "https://github.com/jiayaoqijia/raft-rattle"
+}

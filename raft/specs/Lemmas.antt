@@ -1,0 +1,13 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The theorems about one node, over the definitions of specs/Lib.antt. No contract rests on them.
+
+-- The term never falls, and a node votes for one candidate at most in a term.
+pub mod Terms
+-- A leader commits only with a majority and in its own term; a follower keeps its entries before the conflict.
+pub mod Commits
+-- The commit index never falls, and stays within the log.
+pub mod Logs
+-- A leader never overwrites or removes its own entries.
+pub mod Leaders

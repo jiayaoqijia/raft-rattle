@@ -1,0 +1,80 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from native.List use get_elem?-eq-get_or, lengths, elements
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+from Rattle.raft.crate.needs use impl-Raft-become_leader-returns-goal, impl-RawNode-advance_append-returns-goal
+from RattleGenerated.Prelude use inl, inr
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ℕ, List, ◌≡◌, ◌≤◌, ◌<◌, ◌-◌, ◌+◌, cond, eqb, false
+from Rattle.raft.types use MessageType
+from Rattle.raft.specs use Raft, bcast_append_from, bcast_heartbeat_from, reset_from, request_votes_from, reset_one,
+    send_append, send_heartbeat, send, vote_request, id_at, send_aggressively, maybe_send_append, Node, commit_ready,
+    on_persist_ready, gen_light_ready, note_commit
+
+-- Each loop over the voters runs its definition with as much fuel as there are voters left.
+
+pub bcast_append_from-next : (r : Raft) (k n : ℕ) → k < n →
+  bcast_append_from r k (n - k) ≡ bcast_append_from (cond (eqb (id_at r k) r.id) r (send_append r k)) (k + 1) (n - (k + 1))
+bcast_append_from-next r k n lt = let e : n - k ≡ suc (n - (k + 1)) = omega in ap (λ f. bcast_append_from r k f) e
+
+pub bcast_append_from-done : (r : Raft) (k n : ℕ) → n ≤ k → bcast_append_from r k (n - k) ≡ r
+bcast_append_from-done r k n le = let e : n - k ≡ zero = omega in ap (λ f. bcast_append_from r k f) e
+
+pub bcast_heartbeat_from-next : (r : Raft) (k n : ℕ) → k < n →
+  bcast_heartbeat_from r k (n - k)
+  ≡ bcast_heartbeat_from (cond (eqb (id_at r k) r.id) r (send_heartbeat r k)) (k + 1) (n - (k + 1))
+bcast_heartbeat_from-next r k n lt = let e : n - k ≡ suc (n - (k + 1)) = omega in ap (λ f. bcast_heartbeat_from r k f) e
+
+pub bcast_heartbeat_from-done : (r : Raft) (k n : ℕ) → n ≤ k → bcast_heartbeat_from r k (n - k) ≡ r
+bcast_heartbeat_from-done r k n le = let e : n - k ≡ zero = omega in ap (λ f. bcast_heartbeat_from r k f) e
+
+pub reset_from-next : (r : Raft) (k n : ℕ) → k < n → reset_from r k (n - k) ≡ reset_from (reset_one r k) (k + 1) (n - (k + 1))
+reset_from-next r k n lt = let e : n - k ≡ suc (n - (k + 1)) = omega in ap (λ f. reset_from r k f) e
+
+pub reset_from-done : (r : Raft) (k n : ℕ) → n ≤ k → reset_from r k (n - k) ≡ r
+reset_from-done r k n le = let e : n - k ≡ zero = omega in ap (λ f. reset_from r k f) e
+
+pub request_votes_from-next : (r : Raft) (t : MessageType) (term k n : ℕ) → k < n →
+  request_votes_from r t term k (n - k)
+  ≡ request_votes_from (cond (eqb (id_at r k) r.id) r (send r (vote_request r t term (id_at r k)))) t term (k + 1)
+      (n - (k + 1))
+request_votes_from-next r t term k n lt =
+  let e : n - k ≡ suc (n - (k + 1)) = omega in ap (λ f. request_votes_from r t term k f) e
+
+pub request_votes_from-done : (r : Raft) (t : MessageType) (term k n : ℕ) → n ≤ k → request_votes_from r t term k (n - k) ≡ r
+request_votes_from-done r t term k n le = let e : n - k ≡ zero = omega in ap (λ f. request_votes_from r t term k f) e
+
+pub send_aggressively-next : (r : Raft) (k fuel : ℕ) → 0 < fuel →
+  send_aggressively r k fuel
+  ≡ cond (maybe_send_append r k false).1 (send_aggressively (maybe_send_append r k false).0 k (fuel - 1))
+      (maybe_send_append r k false).0
+send_aggressively-next r k fuel lt = let e : fuel ≡ suc (fuel - 1) = omega in ap (λ f. send_aggressively r k f) e
+
+pub ruleset default_tactic = (auto, with_elements, get_elem?-eq-get_or, lengths, elements, append-nil, append_assoc,
+  bcast_append_from-next, bcast_append_from-done, bcast_heartbeat_from-next, bcast_heartbeat_from-done,
+  reset_from-next, reset_from-done, request_votes_from-next, request_votes_from-done,
+  send_aggressively-next)
+
+
+pub impl-Raft-become_leader-returns {𝓁} : impl-Raft-become_leader-returns-goal {𝓁}
+impl-Raft-become_leader-returns known = grind
+
+pub impl-RawNode-advance_append-returns {𝓁} : impl-RawNode-advance_append-returns-goal {𝓁}
+impl-RawNode-advance_append-returns known =
+  let c : Node = commit_ready known.args.self.old known.args.rd in
+  let e1 : known.borrow-commit_ready.new ≡ c = known.commit_ready.ensures.value in
+  let e2 : known.fields_of-self.max_number ≡ c.max_number = ap (λ x. x.max_number) (sym known.fields_of-self.is ∙ e1) in
+  let e3 : known.borrow-on_persist_ready.new ≡ on_persist_ready c c.max_number =
+    known.on_persist_ready.ensures.value ∙ ap (λ x. on_persist_ready x known.fields_of-self.max_number) e1
+    ∙ ap (λ y. on_persist_ready c y) e2 in
+  let e4 : (known.borrow-gen_light_ready.new, known.gen_light_ready-light.result)
+           ≡ gen_light_ready (on_persist_ready c c.max_number) =
+    known.gen_light_ready-light.ensures.value ∙ ap gen_light_ready e3 in
+  known.note_commit.ensures.value ∙ ap (λ g. note_commit g.0 g.1) e4

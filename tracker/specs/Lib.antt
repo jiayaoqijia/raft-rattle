@@ -1,0 +1,223 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What a leader knows of each node's log, as definitions: the messages in flight (`Inflights`), the progress of
+-- one node (`Progress`), and the progress and the votes of all (`ProgressTracker`), with the majority's choices.
+-- Each function of `tracker/src/lib.rt` has the definition of the same name here, with `inflights_` or `progress_`
+-- before the names of those types' methods.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, max, min, not, true, ℕ,
+    ◌&&◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.log.specs use sadd, most
+from native.List use get_or
+from Rattle.tracker.types use ProgressState, Probe, Replicate, VoteResult, Pending, Lost, Won
+
+-- ---- Inflights
+
+-- The last index of each append message in flight, oldest first, and how many there may be.
+pub record Inflights : Type 0 where
+  pub buffer : List ℕ
+  pub cap : ℕ
+
+abbrev pub inflights_new : ℕ → Inflights
+inflights_new cap = record { buffer = []; cap = cap }
+
+abbrev pub inflights_full : Inflights → Bool
+inflights_full i = eqb (length i.buffer) i.cap
+
+-- The crate stops when the buffer is full; this leaves it as it is.
+abbrev pub inflights_add : Inflights → ℕ → Inflights
+inflights_add i x = cond (inflights_full i) i (record i { buffer = i.buffer ++ [ x ] })
+
+-- `xs` without the first ones that are at most `to`.
+abbrev pub freed : List ℕ → ℕ → List ℕ
+freed [] to = []
+freed (x ∷ xs) to = cond (ltb to x) (x ∷ xs) (freed xs to)
+
+abbrev pub inflights_free_to : Inflights → ℕ → Inflights
+inflights_free_to i to = record i { buffer = freed i.buffer to }
+
+abbrev pub free_first : List ℕ → List ℕ
+free_first [] = []
+free_first (x ∷ xs) = freed (x ∷ xs) x
+
+abbrev pub inflights_free_first_one : Inflights → Inflights
+inflights_free_first_one i = record i { buffer = free_first i.buffer }
+
+abbrev pub inflights_reset : Inflights → Inflights
+inflights_reset i = record i { buffer = [] }
+
+-- ---- Progress
+
+pub record Progress : Type 0 where
+  pub matched : ℕ
+  pub next_idx : ℕ
+  pub state : ProgressState
+  pub paused : Bool
+  pub recent_active : Bool
+  pub ins : Inflights
+  pub committed_index : ℕ
+
+abbrev pub progress_new : ℕ → ℕ → Progress
+progress_new next cap = record {
+  matched = 0; next_idx = next; state = Probe; paused = false; recent_active = false; ins = inflights_new cap;
+  committed_index = 0 }
+
+abbrev pub progress_reset : Progress → ℕ → Progress
+progress_reset p next = record p {
+  matched = 0; next_idx = next; state = Probe; paused = false; recent_active = false; ins = inflights_reset p.ins }
+
+abbrev pub progress_become_probe : Progress → Progress
+progress_become_probe p = record p {
+  paused = false; state = Probe; ins = inflights_reset p.ins; next_idx = sadd p.matched 1 }
+
+abbrev pub progress_become_replicate : Progress → Progress
+progress_become_replicate p = record p {
+  paused = false; state = Replicate; ins = inflights_reset p.ins; next_idx = sadd p.matched 1 }
+
+abbrev pub progress_maybe_update : Progress → ℕ → Progress × Bool
+progress_maybe_update p n =
+  cond (ltb p.matched n) (record p { matched = n; paused = false; next_idx = max p.next_idx (sadd n 1) }, true)
+    (record p { next_idx = max p.next_idx (sadd n 1) }, false)
+
+abbrev pub progress_update_committed : Progress → ℕ → Progress
+progress_update_committed p c = record p { committed_index = max p.committed_index c }
+
+abbrev pub progress_optimistic_update : Progress → ℕ → Progress
+progress_optimistic_update p n = record p { next_idx = sadd n 1 }
+
+abbrev pub decr_replicate : Progress → ℕ → Progress × Bool
+decr_replicate p rejected = cond (leb rejected p.matched) (p, false) (record p { next_idx = sadd p.matched 1 }, true)
+
+abbrev pub decr_probe : Progress → ℕ → ℕ → Progress × Bool
+decr_probe p rejected hint =
+  cond (eqb p.next_idx 0 || not (eqb (p.next_idx - 1) rejected)) (p, false)
+    (record p { next_idx = max (min rejected (sadd hint 1)) 1; paused = false }, true)
+
+abbrev pub decr_by : ProgressState → Progress → ℕ → ℕ → Progress × Bool
+decr_by Replicate p rejected hint = decr_replicate p rejected
+decr_by Probe p rejected hint = decr_probe p rejected hint
+
+abbrev pub progress_maybe_decr_to : Progress → ℕ → ℕ → Progress × Bool
+progress_maybe_decr_to p rejected hint = decr_by p.state p rejected hint
+
+abbrev pub paused_in : ProgressState → Progress → Bool
+paused_in Probe p = p.paused
+paused_in Replicate p = inflights_full p.ins
+
+abbrev pub progress_is_paused : Progress → Bool
+progress_is_paused p = paused_in p.state p
+
+abbrev pub progress_resume : Progress → Progress
+progress_resume p = record p { paused = false }
+
+abbrev pub update_in : ProgressState → Progress → ℕ → Progress
+update_in Replicate p last = record p { next_idx = sadd last 1; ins = inflights_add p.ins last }
+update_in Probe p last = record p { paused = true }
+
+abbrev pub progress_update_state : Progress → ℕ → Progress
+progress_update_state p last = update_in p.state p last
+
+-- ---- ProgressTracker: the progress of each voter, by id, and the votes
+
+pub record Tracker : Type 0 where
+  pub progress : List (ℕ × Progress)
+  pub votes : List (ℕ × Bool)
+  pub max_inflight : ℕ
+
+-- Where the progress of `id` is, from `k` on.
+abbrev pub position_from : List (ℕ × Progress) → ℕ → ℕ → Option ℕ
+position_from [] id k = None
+position_from (x ∷ xs) id k = cond (eqb x.0 id) (Some k) (position_from xs id (k + 1))
+
+abbrev pub has : Option ℕ → Bool
+has None = false
+has (Some _) = true
+
+-- Adds a fresh progress for each of `ids` that is not there yet.
+abbrev pub add_voters : List (ℕ × Progress) → List ℕ → ℕ → ℕ → List (ℕ × Progress)
+add_voters ps [] next cap = ps
+add_voters ps (id ∷ ids) next cap =
+  add_voters (cond (has (position_from ps id 0)) ps (ps ++ [ (id, progress_new next cap) ])) ids next cap
+
+abbrev pub tracker_new : List ℕ → ℕ → ℕ → Tracker
+tracker_new voters next cap = record { progress = add_voters [] voters next cap; votes = []; max_inflight = cap }
+
+abbrev pub tracker_id_at : Tracker → ℕ → ℕ
+tracker_id_at t k = (get_or t.progress k (0, progress_new 0 0)).0
+
+abbrev pub position : Tracker → ℕ → Option ℕ
+position t id = position_from t.progress id 0
+
+abbrev pub majority : ℕ → ℕ
+majority n = n / 2 + 1
+
+-- How many have matched at least `v`.
+abbrev pub acked_count : List (ℕ × Progress) → ℕ → ℕ
+acked_count [] v = 0
+acked_count (x ∷ xs) v = cond (leb v x.1.matched) 1 0 + acked_count xs v
+
+-- The largest match that a majority of `all` have reached, among those of `xs`.
+abbrev pub best_acked : List (ℕ × Progress) → List (ℕ × Progress) → ℕ
+best_acked all [] = 0
+best_acked all (x ∷ xs) =
+  max (cond (leb (majority (length all)) (acked_count all x.1.matched)) x.1.matched 0) (best_acked all xs)
+
+-- The crate sorts the matches and takes the one at the majority; this is the same number.
+abbrev pub maximal_committed_index : Tracker → ℕ
+maximal_committed_index t = cond (eqb (length t.progress) 0) most (best_acked t.progress t.progress)
+
+abbrev pub reset_votes : Tracker → Tracker
+reset_votes t = record t { votes = [] }
+
+abbrev pub vote_of : List (ℕ × Bool) → ℕ → Option Bool
+vote_of [] id = None
+vote_of (v ∷ vs) id = cond (eqb v.0 id) (Some v.1) (vote_of vs id)
+
+abbrev pub is_some : Option Bool → Bool
+is_some None = false
+is_some (Some _) = true
+
+abbrev pub record_vote : Tracker → ℕ → Bool → Tracker
+record_vote t id v = cond (is_some (vote_of t.votes id)) t (record t { votes = t.votes ++ [ (id, v) ] })
+
+abbrev pub yes_in : Option Bool → ℕ
+yes_in (Some true) = 1
+yes_in (Some false) = 0
+yes_in None = 0
+
+abbrev pub missing_in : Option Bool → ℕ
+missing_in (Some _) = 0
+missing_in None = 1
+
+abbrev pub yes_count : List (ℕ × Progress) → List (ℕ × Bool) → ℕ
+yes_count [] votes = 0
+yes_count (x ∷ xs) votes = yes_in (vote_of votes x.0) + yes_count xs votes
+
+abbrev pub missing_count : List (ℕ × Progress) → List (ℕ × Bool) → ℕ
+missing_count [] votes = 0
+missing_count (x ∷ xs) votes = missing_in (vote_of votes x.0) + missing_count xs votes
+
+abbrev pub result_of : ℕ → ℕ → ℕ → VoteResult
+result_of n ayes missing =
+  cond (eqb n 0 || leb (majority n) ayes) Won (cond (leb (majority n) (ayes + missing)) Pending Lost)
+
+abbrev pub tally_votes : Tracker → VoteResult
+tally_votes t = result_of (length t.progress) (yes_count t.progress t.votes) (missing_count t.progress t.votes)
+
+-- How many are recently active, counting `me`.
+abbrev pub active_count : List (ℕ × Progress) → ℕ → ℕ
+active_count [] me = 0
+active_count (x ∷ xs) me = cond (eqb x.0 me || x.1.recent_active) 1 0 + active_count xs me
+
+-- Marks `me` active and the others not.
+abbrev pub deactivated : List (ℕ × Progress) → ℕ → List (ℕ × Progress)
+deactivated [] me = []
+deactivated (x ∷ xs) me = (x.0, record x.1 { recent_active = eqb x.0 me }) ∷ deactivated xs me
+
+abbrev pub quorum_recently_active : Tracker → ℕ → Tracker × Bool
+quorum_recently_active t me =
+  (record t { progress = deactivated t.progress me },
+   eqb (length t.progress) 0 || leb (majority (length t.progress)) (active_count t.progress me))

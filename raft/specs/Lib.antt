@@ -1,0 +1,885 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The consensus core of one node of raft 0.7.0, as definitions: how it answers a tick, a message or a proposal,
+-- and what it sends. Each function of `raft/src/lib.rt` has the definition of the same name here, and its contract
+-- says that it computes it; one that changes the node gives the new node first.
+
+-- The theorems about these definitions. A reviewer can skip `Lemmas`.
+pub mod Lemmas
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, max, min, not, true,
+    ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ⊤
+from native.List use get_or, set
+from Rattle.log.types use Error, ProposalDropped, ConfigInvalid, StepLocalMsg, StepPeerNotFound
+from Rattle.log.specs use Entry, HardState, Log, Store, sadd, most, blank, at, last_index, last_term, commit_info,
+    is_up_to_date, maybe_append, find_conflict_by_term, commit_to, applied_to, maybe_commit, maybe_persist, entries,
+    term, ok_or_zero, store_initial_state, store_last_index, store_first_index
+from Rattle.log.specs use append as log_append, new as log_new, stable_entries as stable_entries_log,
+    next_entries_since, has_next_entries_since
+from Rattle.tracker.types use ProgressState, Probe, Replicate, VoteResult, Pending, Lost, Won
+from Rattle.tracker.specs use Progress, Tracker, Inflights, tracker_new, position, maximal_committed_index,
+    reset_votes, record_vote, tally_votes, quorum_recently_active, progress_reset, progress_become_probe,
+    progress_become_replicate, progress_maybe_update, progress_update_committed, progress_maybe_decr_to,
+    progress_is_paused, progress_resume, progress_update_state, progress_new, inflights_free_to,
+    inflights_free_first_one, inflights_full, tracker_id_at
+from Rattle.raft.types use MessageType, MsgHup, MsgBeat, MsgPropose, MsgAppend, MsgAppendResponse, MsgRequestVote,
+    MsgRequestVoteResponse, MsgHeartbeat, MsgHeartbeatResponse, MsgCheckQuorum, MsgRequestPreVote,
+    MsgRequestPreVoteResponse, StateRole, Follower, Candidate, Leader, PreCandidate
+
+-- ---- Messages
+
+pub record Message : Type 0 where
+  pub msg_type : MessageType
+  pub to : ℕ
+  pub from : ℕ
+  pub term : ℕ
+  pub log_term : ℕ
+  pub index : ℕ
+  pub entries : List Entry
+  pub commit : ℕ
+  pub commit_term : ℕ
+  pub reject : Bool
+  pub reject_hint : ℕ
+
+abbrev pub new_message : ℕ → MessageType → Message
+new_message to t = record {
+  msg_type = t; to = to; from = 0; term = 0; log_term = 0; index = 0; entries = []; commit = 0; commit_term = 0;
+  reject = false; reject_hint = 0 }
+
+abbrev pub is_vote : MessageType → Bool
+is_vote MsgRequestVote = true
+is_vote MsgRequestPreVote = true
+is_vote MsgRequestVoteResponse = true
+is_vote MsgRequestPreVoteResponse = true
+is_vote _ = false
+
+abbrev pub is_vote_request : MessageType → Bool
+is_vote_request MsgRequestVote = true
+is_vote_request MsgRequestPreVote = true
+is_vote_request _ = false
+
+abbrev pub is_propose : MessageType → Bool
+is_propose MsgPropose = true
+is_propose _ = false
+
+abbrev pub is_pre_vote : MessageType → Bool
+is_pre_vote MsgRequestPreVote = true
+is_pre_vote _ = false
+
+abbrev pub is_pre_vote_response : MessageType → Bool
+is_pre_vote_response MsgRequestPreVoteResponse = true
+is_pre_vote_response _ = false
+
+abbrev pub from_leader : MessageType → Bool
+from_leader MsgAppend = true
+from_leader MsgHeartbeat = true
+from_leader _ = false
+
+-- A message that the node makes itself: these carry no term.
+abbrev pub is_local : MessageType → Bool
+is_local MsgHup = true
+is_local MsgBeat = true
+is_local MsgCheckQuorum = true
+is_local _ = false
+
+abbrev pub is_response : MessageType → Bool
+is_response MsgAppendResponse = true
+is_response MsgRequestVoteResponse = true
+is_response MsgHeartbeatResponse = true
+is_response MsgRequestPreVoteResponse = true
+is_response _ = false
+
+abbrev pub vote_resp_msg_type : MessageType → MessageType
+vote_resp_msg_type MsgRequestPreVote = MsgRequestPreVoteResponse
+vote_resp_msg_type _ = MsgRequestVoteResponse
+
+-- A message between nodes without a term, which no node sends: the crate takes it as one of its own.
+abbrev pub unsent : Message → Bool
+unsent m = eqb m.term 0 && not (is_local m.msg_type) && not (is_propose m.msg_type)
+           && not (is_pre_vote_response m.msg_type)
+
+-- ---- The node
+
+abbrev pub is_leader : StateRole → Bool
+is_leader Leader = true
+is_leader _ = false
+
+abbrev pub is_follower : StateRole → Bool
+is_follower Follower = true
+is_follower _ = false
+
+abbrev pub is_candidate : StateRole → Bool
+is_candidate Candidate = true
+is_candidate PreCandidate = true
+is_candidate _ = false
+
+abbrev pub is_pre_candidate : StateRole → Bool
+is_pre_candidate PreCandidate = true
+is_pre_candidate _ = false
+
+pub record Raft : Type 0 where
+  pub term : ℕ
+  pub vote : ℕ
+  pub id : ℕ
+  pub raft_log : Log
+  pub state : StateRole
+  pub promotable : Bool
+  pub leader_id : ℕ
+  pub election_elapsed : ℕ
+  pub heartbeat_elapsed : ℕ
+  pub check_quorum : Bool
+  pub pre_vote : Bool
+  pub heartbeat_timeout : ℕ
+  pub election_timeout : ℕ
+  pub randomized_election_timeout : ℕ
+  pub min_election_timeout : ℕ
+  pub max_election_timeout : ℕ
+  pub seed : ℕ
+  pub prs : Tracker
+  pub msgs : List Message
+
+pub record SoftState : Type 0 where
+  pub leader_id : ℕ
+  pub raft_state : StateRole
+
+abbrev pub soft_state : Raft → SoftState
+soft_state r = record { leader_id = r.leader_id; raft_state = r.state }
+
+abbrev pub hard_state : Raft → HardState
+hard_state r = record { term = r.term; vote = r.vote; commit = r.raft_log.committed }
+
+-- ---- The progress of the voter at `k`
+
+abbrev pub no_progress : Progress
+no_progress = progress_new 0 0
+
+abbrev pub id_at : Raft → ℕ → ℕ
+id_at r k = tracker_id_at r.prs k
+
+abbrev pub pr_at : Raft → ℕ → Progress
+pr_at r k = (get_or r.prs.progress k (0, no_progress)).1
+
+abbrev pub with_pr : Raft → ℕ → Progress → Raft
+with_pr r k p = record r { prs = record r.prs { progress = set r.prs.progress k (id_at r k, p) } }
+
+abbrev pub voters : Raft → ℕ
+voters r = length r.prs.progress
+
+-- ---- Sending
+
+abbrev pub sent : Raft → Message → Message
+sent r m = record m {
+  from = cond (eqb m.from 0) r.id m.from;
+  term = cond (is_vote m.msg_type) m.term (cond (is_propose m.msg_type) 0 r.term) }
+
+abbrev pub send : Raft → Message → Raft
+send r m = record r { msgs = r.msgs ++ [ sent r m ] }
+
+abbrev pub last_of : List Entry → ℕ
+last_of es = (at es (length es - 1)).index
+
+abbrev pub prepare_send_entries : Raft → ℕ → ℕ → List Entry → Raft × Message
+prepare_send_entries r k t ents =
+  (cond (eqb (length ents) 0) r (with_pr r k (progress_update_state (pr_at r k) (last_of ents))),
+   record (new_message (id_at r k) MsgAppend) {
+     index = (pr_at r k).next_idx - 1; log_term = t; entries = ents; commit = r.raft_log.committed })
+
+abbrev pub send_entries : Raft × Message → Raft
+send_entries rm = send rm.0 rm.1
+
+abbrev pub empty_or_err : Result (List Entry) Error → Bool
+empty_or_err (Ok es) = eqb (length es) 0
+empty_or_err (Err _) = true
+
+abbrev pub with_entries : Raft → ℕ → Result ℕ Error → Result (List Entry) Error → Raft × Bool
+with_entries r k (Ok t) (Ok es) = (send_entries (prepare_send_entries r k t es), true)
+with_entries r k (Ok t) (Err _) = (r, false)
+with_entries r k (Err _) _ = (r, false)
+
+-- Without snapshots, a node that the log can't serve gets nothing.
+abbrev pub maybe_send_append : Raft → ℕ → Bool → Raft × Bool
+maybe_send_append r k allow_empty =
+  cond (leb (voters r) k || progress_is_paused (pr_at r k)) (r, false)
+    (cond (not allow_empty && empty_or_err (entries r.raft_log (pr_at r k).next_idx)) (r, false)
+      (with_entries r k (term r.raft_log ((pr_at r k).next_idx - 1)) (entries r.raft_log (pr_at r k).next_idx)))
+
+abbrev pub send_append : Raft → ℕ → Raft
+send_append r k = (maybe_send_append r k true).0
+
+-- The crate sends until nothing is left; without a limit on a message's size, one message takes all, so `fuel`
+-- tries are enough.
+abbrev pub send_aggressively : Raft → ℕ → ℕ → Raft
+send_aggressively r k zero = r
+send_aggressively r k (suc fuel) =
+  cond (maybe_send_append r k false).1 (send_aggressively (maybe_send_append r k false).0 k fuel)
+    (maybe_send_append r k false).0
+
+abbrev pub send_append_aggressively : Raft → ℕ → Raft
+send_append_aggressively r k = send_aggressively r k 4
+
+abbrev pub send_heartbeat : Raft → ℕ → Raft
+send_heartbeat r k =
+  cond (leb (voters r) k) r
+    (send r (record (new_message (id_at r k) MsgHeartbeat) { commit = min (pr_at r k).matched r.raft_log.committed }))
+
+-- To each voter but this one, from the one at `k`, with `fuel` left.
+abbrev pub bcast_append_from : Raft → ℕ → ℕ → Raft
+bcast_append_from r k zero = r
+bcast_append_from r k (suc fuel) =
+  bcast_append_from (cond (eqb (id_at r k) r.id) r (send_append r k)) (k + 1) fuel
+
+abbrev pub bcast_append : Raft → Raft
+bcast_append r = bcast_append_from r 0 (voters r)
+
+abbrev pub bcast_heartbeat_from : Raft → ℕ → ℕ → Raft
+bcast_heartbeat_from r k zero = r
+bcast_heartbeat_from r k (suc fuel) =
+  bcast_heartbeat_from (cond (eqb (id_at r k) r.id) r (send_heartbeat r k)) (k + 1) fuel
+
+abbrev pub bcast_heartbeat : Raft → Raft
+bcast_heartbeat r = bcast_heartbeat_from r 0 (voters r)
+
+-- ---- Committing
+
+abbrev pub committed_self : Raft → Option ℕ → Raft
+committed_self r None = r
+committed_self r (Some k) = cond (leb (voters r) k) r (with_pr r k (progress_update_committed (pr_at r k) r.raft_log.committed))
+
+abbrev pub maybe_commit_raft : Raft → Raft × Bool
+maybe_commit_raft r =
+  cond (maybe_commit r.raft_log (maximal_committed_index r.prs) r.term).1
+    (committed_self (record r { raft_log = (maybe_commit r.raft_log (maximal_committed_index r.prs) r.term).0 })
+       (position r.prs r.id), true)
+    (r, false)
+
+abbrev pub commit_apply : Raft → ℕ → Raft
+commit_apply r applied = record r { raft_log = applied_to r.raft_log applied }
+
+-- ---- Terms and roles
+
+-- The next value of the generator of election timeouts.
+abbrev pub next_seed : ℕ → ℕ
+next_seed s = (s * 6364136223846793005 % 18446744073709551616 + 1442695040888963407) % 18446744073709551616
+
+abbrev pub timeout_of : ℕ → ℕ → ℕ → ℕ
+timeout_of lo hi s = cond (leb hi lo) lo (lo + s / 8589934592 % (hi - lo))
+
+abbrev pub reset_randomized_election_timeout : Raft → Raft
+reset_randomized_election_timeout r = record r {
+  seed = next_seed r.seed;
+  randomized_election_timeout = timeout_of r.min_election_timeout r.max_election_timeout (next_seed r.seed) }
+
+abbrev pub reset_one : Raft → ℕ → Raft
+reset_one r k =
+  cond (leb (voters r) k) r (with_pr r k (cond (eqb (id_at r k) r.id)
+    (record (progress_reset (pr_at r k) (sadd (last_index r.raft_log) 1)) {
+       matched = r.raft_log.persisted; committed_index = r.raft_log.committed })
+    (progress_reset (pr_at r k) (sadd (last_index r.raft_log) 1))))
+
+abbrev pub reset_from : Raft → ℕ → ℕ → Raft
+reset_from r k zero = r
+reset_from r k (suc fuel) = reset_from (reset_one r k) (k + 1) fuel
+
+abbrev pub with_term : Raft → ℕ → Raft
+with_term r t = cond (eqb r.term t) r (record r { term = t; vote = 0 })
+
+abbrev pub reset : Raft → ℕ → Raft
+reset r t =
+  let r1 : Raft = reset_randomized_election_timeout (with_term r t) in
+  let r2 : Raft = record r1 { leader_id = 0; election_elapsed = 0; heartbeat_elapsed = 0; prs = reset_votes r1.prs } in
+  reset_from r2 0 (voters r2)
+
+abbrev pub become_follower : Raft → ℕ → ℕ → Raft
+become_follower r t leader = record (reset r t) { leader_id = leader; state = Follower }
+
+-- The crate stops when a leader is asked to become a candidate; this leaves it as it is.
+abbrev pub become_candidate : Raft → Raft
+become_candidate r = cond (is_leader r.state) r (record (reset r (sadd r.term 1)) { vote = r.id; state = Candidate })
+
+abbrev pub become_pre_candidate : Raft → Raft
+become_pre_candidate r =
+  cond (is_leader r.state) r (record r { state = PreCandidate; prs = reset_votes r.prs; leader_id = 0 })
+
+-- Gives each entry this term and the next index, from `next` on.
+abbrev pub stamp : ℕ → ℕ → List Entry → List Entry
+stamp t next [] = []
+stamp t next (e ∷ es) = record e { term = t; index = next } ∷ stamp t (sadd next 1) es
+
+abbrev pub append_entry : Raft → List Entry → Raft
+append_entry r es = record r { raft_log = log_append r.raft_log (stamp r.term (sadd (last_index r.raft_log) 1) es) }
+
+abbrev pub replicate_self : Raft → Option ℕ → Raft
+replicate_self r None = r
+replicate_self r (Some k) = cond (leb (voters r) k) r (with_pr r k (progress_become_replicate (pr_at r k)))
+
+-- The crate stops when a follower is asked to become the leader; this leaves it as it is.
+abbrev pub become_leader : Raft → Raft
+become_leader r =
+  cond (is_follower r.state) r
+    (let r1 : Raft = record (reset r r.term) { leader_id = r.id; state = Leader } in
+     append_entry (replicate_self r1 (position r1.prs r1.id)) [ blank ])
+
+-- ---- Elections
+
+abbrev pub vote_request : Raft → MessageType → ℕ → ℕ → Message
+vote_request r t term to = record (new_message to t) {
+  term = term; index = last_index r.raft_log; log_term = last_term r.raft_log;
+  commit = (commit_info r.raft_log).0; commit_term = (commit_info r.raft_log).1 }
+
+abbrev pub request_votes_from : Raft → MessageType → ℕ → ℕ → ℕ → Raft
+request_votes_from r t term k zero = r
+request_votes_from r t term k (suc fuel) =
+  request_votes_from (cond (eqb (id_at r k) r.id) r (send r (vote_request r t term (id_at r k)))) t term (k + 1) fuel
+
+abbrev pub request_votes : Raft → MessageType → ℕ → Raft
+request_votes r t term = request_votes_from r t term 0 (voters r)
+
+abbrev pub is_won : VoteResult → Bool
+is_won Won = true
+is_won _ = false
+
+abbrev pub won : Raft → Raft
+won r = bcast_append (become_leader r)
+
+abbrev pub poll_result : Raft → VoteResult → Raft
+poll_result r Won = won r
+poll_result r Lost = become_follower r r.term 0
+poll_result r Pending = r
+
+abbrev pub poll_as_candidate : Raft → ℕ → Bool → Raft × VoteResult
+poll_as_candidate r from vote =
+  let r1 : Raft = record r { prs = record_vote r.prs from vote } in
+  (poll_result r1 (tally_votes r1.prs), tally_votes r1.prs)
+
+-- The crate adds 1 to the term with no check; at the largest term this does not campaign.
+abbrev pub campaign_election : Raft → Raft
+campaign_election r =
+  let r1 : Raft = become_candidate r in
+  cond (eqb r.term most) r
+    (cond (is_won (poll_as_candidate r1 r1.id true).1) (poll_as_candidate r1 r1.id true).0
+      (request_votes (poll_as_candidate r1 r1.id true).0 MsgRequestVote r1.term))
+
+abbrev pub poll_outcome : Raft → VoteResult → Raft
+poll_outcome r Won = cond (is_pre_candidate r.state) (campaign_election r) (won r)
+poll_outcome r Lost = become_follower r r.term 0
+poll_outcome r Pending = r
+
+abbrev pub poll : Raft → ℕ → Bool → Raft × VoteResult
+poll r from vote =
+  let r1 : Raft = record r { prs = record_vote r.prs from vote } in
+  (poll_outcome r1 (tally_votes r1.prs), tally_votes r1.prs)
+
+abbrev pub campaign_pre : Raft → Raft
+campaign_pre r =
+  let r1 : Raft = become_pre_candidate r in
+  cond (is_won (poll r1 r1.id true).1) (poll r1 r1.id true).0
+    (request_votes (poll r1 r1.id true).0 MsgRequestPreVote (sadd r1.term 1))
+
+-- The crate adds 1 to the term with no check; at the largest term this does not campaign.
+abbrev pub hup : Raft → Raft
+hup r = cond (is_leader r.state || eqb r.term most) r (cond r.pre_vote (campaign_pre r) (campaign_election r))
+
+abbrev pub vote_granted : Raft → Message → Raft
+vote_granted r m =
+  let r1 : Raft = send r (record (new_message m.from (vote_resp_msg_type m.msg_type)) { term = m.term }) in
+  cond (is_pre_vote m.msg_type) r1 (record r1 { election_elapsed = 0; vote = m.from })
+
+abbrev pub maybe_commit_by_vote : Raft → Message → Raft
+maybe_commit_by_vote r m =
+  cond (eqb m.commit 0 || eqb m.commit_term 0 || leb m.commit r.raft_log.committed || is_leader r.state) r
+    (record r { raft_log = (maybe_commit r.raft_log m.commit m.commit_term).0 })
+
+abbrev pub vote_rejected : Raft → Message → Raft
+vote_rejected r m =
+  maybe_commit_by_vote
+    (send r (record (new_message m.from (vote_resp_msg_type m.msg_type)) {
+       reject = true; term = r.term; commit = (commit_info r.raft_log).0; commit_term = (commit_info r.raft_log).1 }))
+    m
+
+abbrev pub can_vote : Raft → Message → Bool
+can_vote r m = eqb r.vote m.from || (eqb r.vote 0 && eqb r.leader_id 0) || (is_pre_vote m.msg_type && ltb r.term m.term)
+
+abbrev pub handle_vote : Raft → Message → Raft
+handle_vote r m =
+  cond (can_vote r m && is_up_to_date r.raft_log m.index m.log_term) (vote_granted r m) (vote_rejected r m)
+
+abbrev pub or_zero : Option ℕ → ℕ
+or_zero None = 0
+or_zero (Some t) = t
+
+-- ---- Followers
+
+abbrev pub append_reply : Raft → Message → Log × Option (ℕ × ℕ) → Raft
+append_reply r m (l, Some p) =
+  send (record r { raft_log = l })
+    (record (new_message m.from MsgAppendResponse) { index = p.1; commit = l.committed })
+append_reply r m (l, None) =
+  send (record r { raft_log = l })
+    (record (new_message m.from MsgAppendResponse) {
+       index = m.index; reject = true;
+       reject_hint = (find_conflict_by_term l (min m.index (last_index l)) m.log_term).0;
+       log_term = or_zero (find_conflict_by_term l (min m.index (last_index l)) m.log_term).1;
+       commit = l.committed })
+
+abbrev pub handle_append_entries : Raft → Message → Raft
+handle_append_entries r m =
+  cond (ltb m.index r.raft_log.committed)
+    (send r (record (new_message m.from MsgAppendResponse) {
+       index = r.raft_log.committed; commit = r.raft_log.committed }))
+    (append_reply r m (maybe_append r.raft_log m.index m.log_term m.commit m.entries))
+
+abbrev pub handle_heartbeat : Raft → Message → Raft
+handle_heartbeat r m =
+  let r1 : Raft = record r { raft_log = commit_to r.raft_log m.commit } in
+  send r1 (record (new_message m.from MsgHeartbeatResponse) { commit = r1.raft_log.committed })
+
+abbrev pub by_state : ProgressState → Progress → ℕ → Progress
+by_state Probe p index = progress_become_replicate p
+by_state Replicate p index = record p { ins = inflights_free_to p.ins index }
+
+-- ---- Leaders
+
+abbrev pub after_update : Raft → ℕ → Message → Bool → Raft
+after_update r k m old_paused =
+  cond (leb (voters r) k) r (
+  let r1 : Raft = with_pr r k (by_state (pr_at r k).state (pr_at r k) m.index) in
+  let r2 : Raft × Bool = maybe_commit_raft r1 in
+  send_append_aggressively (cond r2.1 (bcast_append r2.0) (cond old_paused (send_append r2.0 k) r2.0)) k)
+
+abbrev pub probe_in : ProgressState → Progress → Progress
+probe_in Replicate p = progress_become_probe p
+probe_in Probe p = p
+
+abbrev pub probe_if : Progress → Progress
+probe_if p = probe_in p.state p
+
+abbrev pub after_reject : Raft → ℕ → Message → ℕ → Raft
+after_reject r k m hint =
+  cond (leb (voters r) k) r (cond (progress_maybe_decr_to (pr_at r k) m.index hint).1
+    (send_append (with_pr r k (probe_if (progress_maybe_decr_to (pr_at r k) m.index hint).0)) k) r)
+
+abbrev pub next_probe : Raft → Message → ℕ
+next_probe r m =
+  cond (m.reject && ltb 0 m.log_term) (find_conflict_by_term r.raft_log m.reject_hint m.log_term).0 m.reject_hint
+
+-- An accepted append: the voter at `k` has progress `p` before it takes the index of `m`.
+abbrev pub accept_at : Raft → ℕ → Message → Progress → Raft
+accept_at r k m p =
+  cond (progress_maybe_update p m.index).1
+    (after_update (with_pr r k (progress_maybe_update p m.index).0) k m (progress_is_paused p))
+    (with_pr r k (progress_maybe_update p m.index).0)
+
+abbrev pub handle_append_response_at : Raft → ℕ → Message → Raft
+handle_append_response_at r k m =
+  cond (leb (voters r) k) r (
+  let p1 : Progress = progress_update_committed (record (pr_at r k) { recent_active = true }) m.commit in
+  cond m.reject (after_reject (with_pr r k p1) k m (next_probe r m)) (accept_at r k m p1))
+
+abbrev pub response_at : Raft → Message → Option ℕ → Raft
+response_at r m None = r
+response_at r m (Some k) = cond (leb (voters r) k) r (handle_append_response_at r k m)
+
+abbrev pub handle_append_response : Raft → Message → Raft
+handle_append_response r m = response_at r m (position r.prs m.from)
+
+abbrev pub is_replicate : ProgressState → Bool
+is_replicate Replicate = true
+is_replicate Probe = false
+
+abbrev pub heartbeat_progress : Progress → ℕ → Progress
+heartbeat_progress p commit =
+  let p1 : Progress = progress_resume (record (progress_update_committed p commit) { recent_active = true }) in
+  cond (is_replicate p1.state && inflights_full p1.ins) (record p1 { ins = inflights_free_first_one p1.ins }) p1
+
+abbrev pub heartbeat_response_at : Raft → ℕ → Message → Raft
+heartbeat_response_at r k m =
+  cond (leb (voters r) k) r (
+  let r1 : Raft = with_pr r k (heartbeat_progress (pr_at r k) m.commit) in
+  cond (ltb (pr_at r1 k).matched (last_index r1.raft_log)) (send_append r1 k) r1)
+
+abbrev pub heartbeat_at : Raft → Message → Option ℕ → Raft
+heartbeat_at r m None = r
+heartbeat_at r m (Some k) = cond (leb (voters r) k) r (heartbeat_response_at r k m)
+
+abbrev pub handle_heartbeat_response : Raft → Message → Raft
+handle_heartbeat_response r m = heartbeat_at r m (position r.prs m.from)
+
+abbrev pub check_quorum_active : Raft → Raft
+check_quorum_active r =
+  let q : Tracker × Bool = quorum_recently_active r.prs r.id in
+  cond q.1 (record r { prs = q.0 }) (become_follower (record r { prs = q.0 }) r.term 0)
+
+abbrev pub is_some_k : Option ℕ → Bool
+is_some_k None = false
+is_some_k (Some _) = true
+
+-- The crate stops on a proposal without entries; this drops it.
+abbrev pub propose : Raft → Message → Raft × Result ⊤ Error
+propose r m =
+  cond (eqb (length m.entries) 0 || not (is_some_k (position r.prs r.id))) (r, Err ProposalDropped)
+    (bcast_append (append_entry r m.entries), Ok tt)
+
+abbrev pub leader_on : MessageType → Raft → Message → Raft × Result ⊤ Error
+leader_on MsgBeat r m = (bcast_heartbeat r, Ok tt)
+leader_on MsgCheckQuorum r m = (check_quorum_active r, Ok tt)
+leader_on MsgPropose r m = propose r m
+leader_on MsgAppendResponse r m = (handle_append_response r m, Ok tt)
+leader_on MsgHeartbeatResponse r m = (handle_heartbeat_response r m, Ok tt)
+leader_on _ r m = (r, Ok tt)
+
+abbrev pub step_leader : Raft → Message → Raft × Result ⊤ Error
+step_leader r m = leader_on m.msg_type r m
+
+abbrev pub candidate_on : MessageType → Raft → Message → Raft × Result ⊤ Error
+candidate_on MsgPropose r m = (r, Err ProposalDropped)
+candidate_on MsgAppend r m = (handle_append_entries (become_follower r m.term m.from) m, Ok tt)
+candidate_on MsgHeartbeat r m = (handle_heartbeat (become_follower r m.term m.from) m, Ok tt)
+candidate_on MsgRequestPreVoteResponse r m =
+  (cond (is_pre_candidate r.state) (maybe_commit_by_vote (poll r m.from (not m.reject)).0 m) r, Ok tt)
+candidate_on MsgRequestVoteResponse r m =
+  (cond (is_pre_candidate r.state) r (maybe_commit_by_vote (poll r m.from (not m.reject)).0 m), Ok tt)
+candidate_on _ r m = (r, Ok tt)
+
+abbrev pub step_candidate : Raft → Message → Raft × Result ⊤ Error
+step_candidate r m = candidate_on m.msg_type r m
+
+abbrev pub follower_on : MessageType → Raft → Message → Raft × Result ⊤ Error
+follower_on MsgPropose r m =
+  cond (eqb r.leader_id 0) (r, Err ProposalDropped) (send r (record m { to = r.leader_id }), Ok tt)
+follower_on MsgAppend r m = (handle_append_entries (record r { election_elapsed = 0; leader_id = m.from }) m, Ok tt)
+follower_on MsgHeartbeat r m = (handle_heartbeat (record r { election_elapsed = 0; leader_id = m.from }) m, Ok tt)
+follower_on _ r m = (r, Ok tt)
+
+abbrev pub step_follower : Raft → Message → Raft × Result ⊤ Error
+step_follower r m = follower_on m.msg_type r m
+
+-- ---- Step
+
+abbrev pub by_role : StateRole → Raft → Message → Raft × Result ⊤ Error
+by_role Leader r m = step_leader r m
+by_role Follower r m = step_follower r m
+by_role Candidate r m = step_candidate r m
+by_role PreCandidate r m = step_candidate r m
+
+abbrev pub body_on : MessageType → Raft → Message → Raft × Result ⊤ Error
+body_on MsgHup r m = (hup r, Ok tt)
+body_on MsgRequestVote r m = (handle_vote r m, Ok tt)
+body_on MsgRequestPreVote r m = (handle_vote r m, Ok tt)
+body_on t r m = by_role r.state r m
+
+abbrev pub step_body : Raft → Message → Raft × Result ⊤ Error
+step_body r m = body_on m.msg_type r m
+
+abbrev pub in_lease : Raft → Bool
+in_lease r = r.check_quorum && not (eqb r.leader_id 0) && ltb r.election_elapsed r.election_timeout
+
+abbrev pub follow_higher : Raft → Message → Raft
+follow_higher r m =
+  cond (is_pre_vote m.msg_type || (is_pre_vote_response m.msg_type && not m.reject)) r
+    (become_follower r m.term (cond (from_leader m.msg_type) m.from 0))
+
+abbrev pub lower_term : Raft → Message → Raft
+lower_term r m =
+  cond ((r.check_quorum || r.pre_vote) && from_leader m.msg_type) (send r (new_message m.from MsgAppendResponse))
+    (cond (is_pre_vote m.msg_type)
+      (send r (record (new_message m.from MsgRequestPreVoteResponse) { term = r.term; reject = true })) r)
+
+abbrev pub step : Raft → Message → Raft × Result ⊤ Error
+step r m =
+  cond (unsent m) (r, Ok tt)
+    (cond (eqb m.term 0) (step_body r m)
+      (cond (ltb r.term m.term)
+        (cond (is_vote_request m.msg_type && in_lease r) (r, Ok tt) (step_body (follow_higher r m) m))
+        (cond (ltb m.term r.term) (lower_term r m, Ok tt) (step_body r m))))
+
+-- ---- Ticks
+
+abbrev pub tick_election : Raft → Raft × Bool
+tick_election r =
+  let r1 : Raft = record r { election_elapsed = sadd r.election_elapsed 1 } in
+  cond (ltb r1.election_elapsed r1.randomized_election_timeout || not r1.promotable) (r1, false)
+    ((step (record r1 { election_elapsed = 0 }) (record (new_message 0 MsgHup) { from = r.id })).0, true)
+
+-- Each says whether it stepped a message.
+abbrev pub quorum_tick : Raft → Raft × Bool
+quorum_tick r =
+  cond (leb r.election_timeout r.election_elapsed)
+    (cond r.check_quorum
+      ((step (record r { election_elapsed = 0 }) (record (new_message 0 MsgCheckQuorum) { from = r.id })).0, true)
+      (record r { election_elapsed = 0 }, false))
+    (r, false)
+
+abbrev pub beat_tick : Raft → Raft × Bool
+beat_tick r =
+  cond (is_leader r.state && leb r.heartbeat_timeout r.heartbeat_elapsed)
+    ((step (record r { heartbeat_elapsed = 0 }) (record (new_message 0 MsgBeat) { from = r.id })).0, true) (r, false)
+
+abbrev pub tick_heartbeat : Raft → Raft × Bool
+tick_heartbeat r =
+  let q : Raft × Bool = quorum_tick (record r { heartbeat_elapsed = sadd r.heartbeat_elapsed 1;
+                                                election_elapsed = sadd r.election_elapsed 1 }) in
+  ((beat_tick q.0).0, q.1 || (beat_tick q.0).1)
+
+abbrev pub tick : Raft → Raft × Bool
+tick r = cond (is_leader r.state) (tick_heartbeat r) (tick_election r)
+
+-- ---- A new node
+
+pub record Config : Type 0 where
+  pub id : ℕ
+  pub election_tick : ℕ
+  pub heartbeat_tick : ℕ
+  pub applied : ℕ
+  pub max_inflight_msgs : ℕ
+  pub check_quorum : Bool
+  pub pre_vote : Bool
+  pub min_election_tick : ℕ
+  pub max_election_tick : ℕ
+
+abbrev pub min_tick : Config → ℕ
+min_tick c = cond (eqb c.min_election_tick 0) c.election_tick c.min_election_tick
+
+abbrev pub max_tick : Config → ℕ
+max_tick c = cond (eqb c.max_election_tick 0) (min (2 * c.election_tick) most) c.max_election_tick
+
+abbrev pub validate : Config → Bool
+validate c =
+  not (eqb c.id 0) && not (eqb c.heartbeat_tick 0) && ltb c.heartbeat_tick c.election_tick
+  && leb c.election_tick (min_tick c) && ltb (min_tick c) (max_tick c) && not (eqb c.max_inflight_msgs 0)
+
+abbrev pub contains : List ℕ → ℕ → Bool
+contains [] x = false
+contains (y ∷ ys) x = eqb y x || contains ys x
+
+abbrev pub fresh_raft : Config → Store → Raft
+fresh_raft c s = record {
+  term = 0; vote = 0; id = c.id; raft_log = log_new s; state = Follower; promotable = contains s.voters c.id;
+  leader_id = 0; election_elapsed = 0; heartbeat_elapsed = 0; check_quorum = c.check_quorum; pre_vote = c.pre_vote;
+  heartbeat_timeout = c.heartbeat_tick; election_timeout = c.election_tick; randomized_election_timeout = 0;
+  min_election_timeout = min_tick c; max_election_timeout = max_tick c; seed = c.id;
+  prs = tracker_new s.voters (sadd (store_last_index s) 1) c.max_inflight_msgs; msgs = [] }
+
+abbrev pub is_default_hs : HardState → Bool
+is_default_hs hs = eqb hs.term 0 && eqb hs.vote 0 && eqb hs.commit 0
+
+abbrev pub load_state : Raft → HardState → Raft
+load_state r hs = record r { raft_log = record r.raft_log { committed = hs.commit }; term = hs.term; vote = hs.vote }
+
+abbrev pub hs_fits : Raft → HardState → Bool
+hs_fits r hs = leb r.raft_log.committed hs.commit && leb hs.commit (last_index r.raft_log)
+
+abbrev pub started : Raft → ℕ → Raft
+started r applied = let r1 : Raft = cond (eqb applied 0) r (commit_apply r applied) in become_follower r1 r1.term 0
+
+abbrev pub loaded : Raft → HardState → ℕ → Result Raft Error
+loaded r hs applied =
+  cond (is_default_hs hs) (Ok (started r applied))
+    (cond (hs_fits r hs) (Ok (started (load_state r hs) applied)) (Err ConfigInvalid))
+
+-- The crate stops when the hard state's commit index is outside the log; this is ConfigInvalid.
+abbrev pub new : Config → Store → Result Raft Error
+new c s = cond (validate c) (loaded (fresh_raft c s) s.hard_state c.applied) (Err ConfigInvalid)
+
+-- ---- On persisting entries
+
+abbrev pub self_persisted : Raft → Option ℕ → ℕ → Raft
+self_persisted r None index = r
+self_persisted r (Some k) index =
+  cond (leb (voters r) k) r (cond (progress_maybe_update (pr_at r k) index).1
+    (let r1 : Raft × Bool = maybe_commit_raft (with_pr r k (progress_maybe_update (pr_at r k) index).0) in
+     cond r1.1 (bcast_append r1.0) r1.0)
+    (with_pr r k (progress_maybe_update (pr_at r k) index).0))
+
+abbrev pub on_persist_entries : Raft → ℕ → ℕ → Raft
+on_persist_entries r index t =
+  let l : Log × Bool = maybe_persist r.raft_log index t in
+  cond (l.1 && is_leader r.state) (self_persisted (record r { raft_log = l.0 }) (position r.prs r.id) index)
+    (record r { raft_log = l.0 })
+
+-- ---- RawNode
+
+pub record ReadyRecord : Type 0 where
+  pub number : ℕ
+  pub last_entry : Option (ℕ × ℕ)
+
+pub record Node : Type 0 where
+  pub raft : Raft
+  pub prev_ss : SoftState
+  pub prev_hs : HardState
+  pub max_number : ℕ
+  pub records : List ReadyRecord
+  pub commit_since_index : ℕ
+
+pub record LightReady : Type 0 where
+  pub commit_index : Option ℕ
+  pub committed_entries : List Entry
+  pub messages : List Message
+
+pub record Ready : Type 0 where
+  pub number : ℕ
+  pub ss : Option SoftState
+  pub hs : Option HardState
+  pub entries : List Entry
+  pub light : LightReady
+  pub is_persisted_msg : Bool
+  pub must_sync : Bool
+
+abbrev pub node_of : Result Raft Error → ℕ → Result Node Error
+node_of (Err e) applied = Err e
+node_of (Ok r) applied = Ok (record {
+  raft = r; prev_ss = soft_state r; prev_hs = hard_state r; max_number = 0; records = []; commit_since_index = applied })
+
+abbrev pub node_new : Config → Store → Result Node Error
+node_new c s = node_of (new c s) c.applied
+
+abbrev pub node_tick : Node → Node × Bool
+node_tick n = (record n { raft = (tick n.raft).0 }, (tick n.raft).1)
+
+abbrev pub node_campaign : Node → Node × Result ⊤ Error
+node_campaign n = (record n { raft = (step n.raft (new_message 0 MsgHup)).0 }, (step n.raft (new_message 0 MsgHup)).1)
+
+abbrev pub proposal : Node → List ℕ → List ℕ → Message
+proposal n context bytes = record (new_message 0 MsgPropose) {
+  from = n.raft.id; entries = [ record blank { «data» = bytes; context = context } ] }
+
+abbrev pub node_propose : Node → List ℕ → List ℕ → Node × Result ⊤ Error
+node_propose n context bytes =
+  (record n { raft = (step n.raft (proposal n context bytes)).0 }, (step n.raft (proposal n context bytes)).1)
+
+abbrev pub is_some_pos : Option ℕ → Bool
+is_some_pos None = false
+is_some_pos (Some _) = true
+
+abbrev pub node_step : Node → Message → Node × Result ⊤ Error
+node_step n m =
+  cond (is_local m.msg_type) (n, Err StepLocalMsg)
+    (cond (is_some_pos (position n.raft.prs m.from) || not (is_response m.msg_type))
+      (record n { raft = (step n.raft m).0 }, (step n.raft m).1) (n, Err StepPeerNotFound))
+
+abbrev pub role_num : StateRole → ℕ
+role_num Follower = 0
+role_num Candidate = 1
+role_num Leader = 2
+role_num PreCandidate = 3
+
+abbrev pub same_ss : SoftState → SoftState → Bool
+same_ss a b = eqb a.leader_id b.leader_id && eqb (role_num a.raft_state) (role_num b.raft_state)
+
+abbrev pub same_hs : HardState → HardState → Bool
+same_hs a b = eqb a.term b.term && eqb a.vote b.vote && eqb a.commit b.commit
+
+abbrev pub or_none : Option (List Entry) → List Entry
+or_none None = []
+or_none (Some es) = es
+
+-- The committed entries to apply next, and the node after it takes its messages.
+abbrev pub gen_light_ready : Node → Node × LightReady
+gen_light_ready n =
+  let ce : List Entry = or_none (next_entries_since n.raft.raft_log n.commit_since_index) in
+  (record n { raft = record n.raft { msgs = [] };
+              commit_since_index = cond (eqb (length ce) 0) n.commit_since_index (last_of ce) },
+   record { commit_index = None; committed_entries = ce; messages = n.raft.msgs })
+
+abbrev pub has_ready : Node → Bool
+has_ready n =
+  not (eqb (length n.raft.msgs) 0) || not (same_ss (soft_state n.raft) n.prev_ss)
+  || not (same_hs (hard_state n.raft) n.prev_hs) || not (eqb (length n.raft.raft_log.unstable.entries) 0)
+  || has_next_entries_since n.raft.raft_log n.commit_since_index
+
+abbrev pub last_entry_of : List Entry → Option (ℕ × ℕ)
+last_entry_of [] = None
+last_entry_of (e ∷ es) = Some ((at (e ∷ es) (length es)).index, (at (e ∷ es) (length es)).term)
+
+abbrev pub is_some_entry : Option (ℕ × ℕ) → Bool
+is_some_entry None = false
+is_some_entry (Some _) = true
+
+-- The crate checks that no record has entries when the node becomes the leader; this forgets them.
+abbrev pub ready : Node → Node × Ready
+ready n =
+  let number : ℕ = sadd n.max_number 1 in
+  let records : List ReadyRecord =
+    cond (not (is_leader n.prev_ss.raft_state) && is_leader n.raft.state) [] n.records in
+  let ss : SoftState = soft_state n.raft in
+  let hs : HardState = hard_state n.raft in
+  let es : List Entry = n.raft.raft_log.unstable.entries in
+  let light : Node × LightReady = gen_light_ready n in
+  (record light.0 { max_number = number;
+                    records = records ++ [ record { number = number; last_entry = last_entry_of es } ] },
+   record { number = number; ss = cond (same_ss ss n.prev_ss) None (Some ss);
+            hs = cond (same_hs hs n.prev_hs) None (Some hs); entries = es; light = light.1;
+            is_persisted_msg = not (is_leader n.raft.state);
+            must_sync = (not (same_hs hs n.prev_hs) && not (eqb hs.vote n.prev_hs.vote && eqb hs.term n.prev_hs.term))
+                        || not (eqb (length es) 0) })
+
+abbrev pub or_ss : Option SoftState → SoftState → SoftState
+or_ss None s = s
+or_ss (Some s) _ = s
+
+abbrev pub or_hs : Option HardState → HardState → HardState
+or_hs None h = h
+or_hs (Some h) _ = h
+
+abbrev pub stable_last : Raft → Option (ℕ × ℕ) → Raft
+stable_last r None = r
+stable_last r (Some e) = record r { raft_log = stable_entries_log r.raft_log e.0 e.1 }
+
+abbrev pub last_record : List ReadyRecord → Option (ℕ × ℕ)
+last_record [] = None
+last_record (x ∷ xs) = (get_or (x ∷ xs) (length xs) x).last_entry
+
+abbrev pub commit_ready : Node → Ready → Node
+commit_ready n rd =
+  record n { prev_ss = or_ss rd.ss n.prev_ss; prev_hs = or_hs rd.hs n.prev_hs;
+             raft = stable_last n.raft (last_record n.records) }
+
+-- The records up to `number` leave; the last entry among them is persisted.
+abbrev pub persisted_upto : List ReadyRecord → ℕ → Option (ℕ × ℕ) → List ReadyRecord × Option (ℕ × ℕ)
+persisted_upto [] number last = ([], last)
+persisted_upto (x ∷ xs) number last =
+  cond (ltb number x.number) (x ∷ xs, last)
+    (persisted_upto xs number (cond (is_some_entry x.last_entry) x.last_entry last))
+
+abbrev pub persist_last : Raft → Option (ℕ × ℕ) → Raft
+persist_last r None = r
+persist_last r (Some e) = cond (eqb e.0 0) r (on_persist_entries r e.0 e.1)
+
+abbrev pub on_persist_ready : Node → ℕ → Node
+on_persist_ready n number =
+  record n { records = (persisted_upto n.records number None).0;
+             raft = persist_last n.raft (persisted_upto n.records number None).1 }
+
+-- A commit index past the one the application knows goes into the light ready.
+abbrev pub note_commit : Node → LightReady → Node × LightReady
+note_commit n l =
+  cond (ltb n.prev_hs.commit n.raft.raft_log.committed)
+    (record n { prev_hs = record n.prev_hs { commit = n.raft.raft_log.committed } },
+     record l { commit_index = Some n.raft.raft_log.committed })
+    (n, l)
+
+abbrev pub advance_append : Node → Ready → Node × LightReady
+advance_append n rd =
+  let n1 : Node = on_persist_ready (commit_ready n rd) (commit_ready n rd).max_number in
+  let g : Node × LightReady = gen_light_ready n1 in
+  note_commit g.0 g.1
+
+abbrev pub advance_apply_to : Node → ℕ → Node
+advance_apply_to n applied = record n { raft = commit_apply n.raft applied }
+
+abbrev pub advance : Node → Ready → Node × LightReady
+advance n rd =
+  let a : Node × LightReady = advance_append n rd in (advance_apply_to a.0 n.commit_since_index, a.1)
+
+abbrev pub advance_apply : Node → Node
+advance_apply n = advance_apply_to n n.commit_since_index
+
+abbrev pub validate_result : Config → Result ⊤ Error
+validate_result c = cond (validate c) (Ok tt) (Err ConfigInvalid)
+
+abbrev pub config_new : ℕ → Config
+config_new id = record {
+  id = id; election_tick = 20; heartbeat_tick = 2; applied = 0; max_inflight_msgs = 256; check_quorum = false;
+  pre_vote = false; min_election_tick = 0; max_election_tick = 0 }

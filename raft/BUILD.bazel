@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "raft",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//log",
+        "//tracker",
+        "@rattle//library/std",
+    ],
+)

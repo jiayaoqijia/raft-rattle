@@ -1,0 +1,466 @@
+// Copyright 2026 The raft-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! What a leader of raft 0.7.0 knows of each node's log: the append messages in flight (`Inflights`), the progress
+//! of one node (`Progress`), and the progress and votes of all voters (`ProgressTracker`), with the majority's
+//! choices, without snapshots, learners or joint configurations. Each function's contract is the definition of the
+//! same name in `tracker/specs/Lib.antt`, with `inflights_` or `progress_` before the names of those methods.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+// ---- Inflights
+
+/// The last index of each append message in flight, oldest first, and how many there may be.
+#[derive(Debug, Drop)]
+pub struct Inflights {
+    buffer: Vec<u64>,
+    cap: usize,
+}
+
+impl Model for Inflights {
+    ghost Value = { specs.Inflights };
+    ghost Inflights = { λ buffer cap. record { buffer = buffer; cap = cap } };
+}
+
+impl Inflights {
+    #[total]
+    pub fn new(cap: usize) -> Inflights
+        ensures { result ≡ specs.inflights_new cap }
+    {
+        Inflights { buffer: Vec::new(), cap }
+    }
+
+    #[total]
+    pub fn copy(&self) -> Inflights
+        ensures { result ≡ self.now }
+    {
+        Inflights { buffer: self.buffer.clone(), cap: self.cap }
+    }
+
+    #[total]
+    pub fn full(&self) -> bool
+        ensures { result ≡ specs.inflights_full self.now }
+    {
+        self.buffer.len() == self.cap
+    }
+
+    #[total]
+    pub fn count(&self) -> usize
+        ensures { result ≡ length self.now.buffer }
+    {
+        self.buffer.len()
+    }
+
+    /// Adds a message whose last index is `inflight`, unless the buffer is full.
+    #[total]
+    pub fn add(&mut self, inflight: u64)
+        ensures { self.new ≡ specs.inflights_add self.old inflight }
+    {
+        if self.full() {
+            return;
+        }
+        self.buffer.push(inflight);
+    }
+
+    /// Frees the first messages whose last index is at most `to`.
+    #[total]
+    pub fn free_to(&mut self, to: u64)
+        ensures { self.new ≡ specs.inflights_free_to self.old to }
+    {
+        let mut out: Vec<u64> = Vec::new();
+        let mut keeping = false;
+        for x in &self.buffer {
+            if keeping || to < *x {
+                keeping = true;
+                out.push(*x);
+            }
+        }
+        self.buffer = out;
+    }
+
+    #[total]
+    pub fn free_first_one(&mut self)
+        ensures { self.new ≡ specs.inflights_free_first_one self.old }
+    {
+        if self.buffer.is_empty() {
+            return;
+        }
+        let first = self.buffer[0];
+        self.free_to(first);
+    }
+
+    #[total]
+    pub fn reset(&mut self)
+        ensures { self.new ≡ specs.inflights_reset self.old }
+    {
+        self.buffer = Vec::new();
+    }
+}
+
+// ---- Progress
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum ProgressState {
+    Probe,
+    Replicate,
+}
+
+/// What a leader knows of one node's log: the last entry it matched, the next to send, and the messages in flight.
+#[derive(Debug, Drop)]
+pub struct Progress {
+    pub matched: u64,
+    pub next_idx: u64,
+    pub state: ProgressState,
+    pub paused: bool,
+    pub recent_active: bool,
+    pub ins: Inflights,
+    pub committed_index: u64,
+}
+
+impl Model for Progress {
+    ghost Value = { specs.Progress };
+    ghost Progress = {
+        λ matched next_idx state paused recent_active ins committed_index.
+          record { matched = matched; next_idx = next_idx; state = state; paused = paused;
+                   recent_active = recent_active; ins = ins; committed_index = committed_index }
+    };
+}
+
+impl Progress {
+    #[total]
+    pub fn new(next_idx: u64, ins_size: usize) -> Progress
+        ensures { result ≡ specs.progress_new next_idx ins_size }
+    {
+        Progress {
+            matched: 0,
+            next_idx,
+            state: ProgressState::Probe,
+            paused: false,
+            recent_active: false,
+            ins: Inflights::new(ins_size),
+            committed_index: 0,
+        }
+    }
+
+    #[total]
+    pub fn copy(&self) -> Progress
+        ensures { result ≡ self.now }
+    {
+        Progress {
+            matched: self.matched,
+            next_idx: self.next_idx,
+            state: self.state,
+            paused: self.paused,
+            recent_active: self.recent_active,
+            ins: self.ins.copy(),
+            committed_index: self.committed_index,
+        }
+    }
+
+    #[total]
+    pub fn reset(&mut self, next_idx: u64)
+        ensures { self.new ≡ specs.progress_reset self.old next_idx }
+    {
+        self.matched = 0;
+        self.next_idx = next_idx;
+        self.state = ProgressState::Probe;
+        self.paused = false;
+        self.recent_active = false;
+        self.ins.reset();
+    }
+
+    #[total]
+    pub fn become_probe(&mut self)
+        ensures { self.new ≡ specs.progress_become_probe self.old }
+    {
+        self.paused = false;
+        self.state = ProgressState::Probe;
+        self.ins.reset();
+        self.next_idx = self.matched.saturating_add(1);
+    }
+
+    #[total]
+    pub fn become_replicate(&mut self)
+        ensures { self.new ≡ specs.progress_become_replicate self.old }
+    {
+        self.paused = false;
+        self.state = ProgressState::Replicate;
+        self.ins.reset();
+        self.next_idx = self.matched.saturating_add(1);
+    }
+
+    /// Records that the node matched up to `n`, and says whether that is more than before.
+    #[total]
+    pub fn maybe_update(&mut self, n: u64) -> bool
+        ensures { (self.new, result) ≡ specs.progress_maybe_update self.old n }
+    {
+        let need_update = self.matched < n;
+        if need_update {
+            self.matched = n;
+            self.paused = false;
+        }
+        let next = n.saturating_add(1);
+        if self.next_idx < next {
+            self.next_idx = next;
+        }
+        need_update
+    }
+
+    #[total]
+    pub fn update_committed(&mut self, committed_index: u64)
+        ensures { self.new ≡ specs.progress_update_committed self.old committed_index }
+    {
+        if committed_index > self.committed_index {
+            self.committed_index = committed_index;
+        }
+    }
+
+    #[total]
+    pub fn optimistic_update(&mut self, n: u64)
+        ensures { self.new ≡ specs.progress_optimistic_update self.old n }
+    {
+        self.next_idx = n.saturating_add(1);
+    }
+
+    /// Steps back after the node refused the entries after `rejected`, to `match_hint + 1` at most, and says whether
+    /// it did.
+    #[total]
+    pub fn maybe_decr_to(&mut self, rejected: u64, match_hint: u64) -> bool
+        ensures { (self.new, result) ≡ specs.progress_maybe_decr_to self.old rejected match_hint }
+    {
+        match self.state {
+            ProgressState::Replicate => {
+                if rejected <= self.matched {
+                    return false;
+                }
+                self.next_idx = self.matched.saturating_add(1);
+                true
+            }
+            ProgressState::Probe => {
+                if self.next_idx == 0 || self.next_idx - 1 != rejected {
+                    return false;
+                }
+                let hint = match_hint.saturating_add(1);
+                let next = if rejected < hint { rejected } else { hint };
+                self.next_idx = if next < 1 { 1 } else { next };
+                self.paused = false;
+                true
+            }
+        }
+    }
+
+    #[total]
+    pub fn is_paused(&self) -> bool
+        ensures { result ≡ specs.progress_is_paused self.now }
+    {
+        match self.state {
+            ProgressState::Probe => self.paused,
+            ProgressState::Replicate => self.ins.full(),
+        }
+    }
+
+    #[total]
+    pub fn resume(&mut self)
+        ensures { self.new ≡ specs.progress_resume self.old }
+    {
+        self.paused = false;
+    }
+
+    /// After sending entries up to `last`: in Replicate, sends on from there; in Probe, waits for the answer.
+    #[total]
+    pub fn update_state(&mut self, last: u64)
+        ensures { self.new ≡ specs.progress_update_state self.old last }
+    {
+        match self.state {
+            ProgressState::Replicate => {
+                self.next_idx = last.saturating_add(1);
+                self.ins.add(last);
+            }
+            ProgressState::Probe => self.paused = true,
+        }
+    }
+}
+
+// ---- ProgressTracker
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum VoteResult {
+    Pending,
+    Lost,
+    Won,
+}
+
+/// The progress of each voter, by id, and the votes of an election.
+#[derive(Debug, Drop)]
+pub struct ProgressTracker {
+    pub progress: Vec<(u64, Progress)>,
+    pub votes: Vec<(u64, bool)>,
+    pub max_inflight: usize,
+}
+
+impl Model for ProgressTracker {
+    ghost Value = { specs.Tracker };
+    ghost ProgressTracker = {
+        λ progress votes max_inflight. record { progress = progress; votes = votes; max_inflight = max_inflight }
+    };
+}
+
+/// The number of voters needed for a majority of `n`.
+#[total]
+pub fn majority(n: usize) -> usize
+    ensures { result ≡ specs.majority n }
+{
+    n / 2 + 1
+}
+
+impl ProgressTracker {
+    /// A fresh progress for each of `voters`, once for each id, with `next_idx` to send next.
+    #[total]
+    pub fn new(voters: &[u64], next_idx: u64, max_inflight: usize) -> ProgressTracker
+        ensures { result ≡ specs.tracker_new voters.now next_idx max_inflight }
+    {
+        let mut t = ProgressTracker { progress: Vec::new(), votes: Vec::new(), max_inflight };
+        for id in voters {
+            if t.position(*id).is_none() {
+                t.progress.push((*id, Progress::new(next_idx, max_inflight)));
+            }
+        }
+        t
+    }
+
+    /// The id of the voter at `k`, or 0 past the last.
+    #[total]
+    pub fn id_at(&self, k: usize) -> u64
+        ensures { result ≡ specs.tracker_id_at self.now k }
+    {
+        if k < self.progress.len() { self.progress[k].0 } else { 0 }
+    }
+
+    /// Where the progress of `id` is.
+    #[total]
+    pub fn position(&self, id: u64) -> Option<usize>
+        ensures { result ≡ specs.position self.now id }
+    {
+        let mut k: usize = 0;
+        for x in &self.progress {
+            if x.0 == id {
+                return Some(k);
+            }
+            k = k + 1;
+        }
+        None
+    }
+
+    #[total]
+    fn acked_count(&self, v: u64) -> usize
+        ensures { result ≡ specs.acked_count self.now.progress v }
+    {
+        let mut count: usize = 0;
+        for x in &self.progress {
+            if v <= x.1.matched {
+                count = count + 1;
+            }
+        }
+        count
+    }
+
+    /// The largest index that a majority of the voters have matched.
+    #[total]
+    pub fn maximal_committed_index(&self) -> u64
+        ensures { result ≡ specs.maximal_committed_index self.now }
+    {
+        let n = self.progress.len();
+        if n == 0 {
+            return u64::MAX;
+        }
+        let q = majority(n);
+        let mut best: u64 = 0;
+        for x in &self.progress {
+            let m = x.1.matched;
+            let v = if q <= self.acked_count(m) { m } else { 0 };
+            if best < v {
+                best = v;
+            }
+        }
+        best
+    }
+
+    #[total]
+    pub fn reset_votes(&mut self)
+        ensures { self.new ≡ specs.reset_votes self.old }
+    {
+        self.votes = Vec::new();
+    }
+
+    #[total]
+    fn vote_of(&self, id: u64) -> Option<bool>
+        ensures { result ≡ specs.vote_of self.now.votes id }
+    {
+        for v in &self.votes {
+            if v.0 == id {
+                return Some(v.1);
+            }
+        }
+        None
+    }
+
+    /// Records the vote of `id`, unless it voted before.
+    #[total]
+    pub fn record_vote(&mut self, id: u64, vote: bool)
+        ensures { self.new ≡ specs.record_vote self.old id vote }
+    {
+        if self.vote_of(id).is_some() {
+            return;
+        }
+        self.votes.push((id, vote));
+    }
+
+    /// Whether the voters chose this node, did not, or may still.
+    #[total]
+    pub fn tally_votes(&self) -> VoteResult
+        ensures { result ≡ specs.tally_votes self.now }
+    {
+        let mut yes: usize = 0;
+        let mut missing: usize = 0;
+        for x in &self.progress {
+            match self.vote_of(x.0) {
+                Some(true) => yes = yes + 1,
+                Some(false) => {}
+                None => missing = missing + 1,
+            }
+        }
+        let n = self.progress.len();
+        let q = majority(n);
+        if n == 0 || q <= yes {
+            VoteResult::Won
+        } else if q <= yes + missing {
+            VoteResult::Pending
+        } else {
+            VoteResult::Lost
+        }
+    }
+
+    /// Whether a majority were active since the last check, counting `perspective_of`; marks that one active and the
+    /// others not.
+    #[total]
+    pub fn quorum_recently_active(&mut self, perspective_of: u64) -> bool
+        ensures { (self.new, result) ≡ specs.quorum_recently_active self.old perspective_of }
+    {
+        let mut active: usize = 0;
+        let mut out: Vec<(u64, Progress)> = Vec::new();
+        for x in &self.progress {
+            let me = x.0 == perspective_of;
+            if me || x.1.recent_active {
+                active = active + 1;
+            }
+            let mut p = x.1.copy();
+            p.recent_active = me;
+            out.push((x.0, p));
+        }
+        let n = out.len();
+        self.progress = out;
+        n == 0 || majority(n) <= active
+    }
+}

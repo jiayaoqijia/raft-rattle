@@ -1,0 +1,61 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.example.crate.needs use deliver-returns-clause-term-goal, deliver-returns-clause-commit-goal,
+    deliver-returns-clause-vote-goal
+from RattleGenerated.Prelude use Bool, cond, eqb, false, leb, not, true, ℕ, ◌&&◌, ◌||◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌^◌, ◌-◌
+from std.Path use refl, ap, sym, ◌∙◌
+from Rattle.log.specs use most
+from Rattle.raft.specs use Raft, Message, Node, node_step, step, is_local, is_some_pos, is_response
+from Rattle.tracker.specs use position
+from Rattle.raft.specs.Lemmas.Terms use tv, tv-refl, step-tv
+from Rattle.raft.specs.Lemmas.Logs use cl, cl-refl, step-cl
+from Rattle.raft.specs.Lemmas.Commits use bool-split
+from Rattle.raft.specs.Lemmas.Leaders use tv-le
+pub ruleset default_tactic = (auto)
+
+-- What the library proves of `step`, for a node's `step`.
+pub node_step-tv : (n : Node) (m : Message) → n.raft.term ≤ most → m.term ≤ most → tv n.raft (node_step n m).0.raft ≡ true
+node_step-tv n m le lem =
+  bool-split (is_local m.msg_type) (λ y. grind (tv-refl n.raft)) (λ nl.
+  bool-split (is_some_pos (position n.raft.prs m.from) || not (is_response m.msg_type))
+    (λ y. grind (step-tv n.raft m le lem)) (λ nn. grind (tv-refl n.raft)))
+
+pub node_step-cl : (n : Node) (m : Message) → m.index ≤ most → cl n.raft (node_step n m).0.raft ≡ true
+node_step-cl n m b =
+  bool-split (is_local m.msg_type) (λ y. grind (cl-refl n.raft)) (λ nl.
+  bool-split (is_some_pos (position n.raft.prs m.from) || not (is_response m.msg_type))
+    (λ y. grind (step-cl n.raft m b)) (λ nn. grind (cl-refl n.raft)))
+
+-- What `deliver` promises, from what the node's step gives.
+pub delivered : (n n2 : Node) (m : Message) → n2 ≡ (node_step n m).0 → n.raft.term ≤ most → m.term ≤ most →
+  m.index ≤ most →
+  (n.raft.term ≤ n2.raft.term) × (n.raft.raft_log.committed ≤ n2.raft.raft_log.committed)
+    × (n2.raft.term ≡ n.raft.term → n.raft.vote ≢ 0 → n2.raft.vote ≡ n.raft.vote)
+delivered n n2 m e b bm bi =
+  let t : tv n.raft n2.raft ≡ true = ap (λ x. tv n.raft x.raft) e ∙ node_step-tv n m b bm in
+  let c : cl n.raft n2.raft ≡ true = ap (λ x. cl n.raft x.raft) e ∙ node_step-cl n m bi in
+  (tv-le n.raft n2.raft t, grind (c), λ same nz. grind (t, same, nz))
+
+pub deliver-returns-clause-term {𝓁} : deliver-returns-clause-term-goal {𝓁}
+deliver-returns-clause-term known =
+  (delivered known.args.n.old known.args.n.new known.args.m.now (ap (λ p. p.0) known.step.ensures.value)
+    (grind (known.term.range, known.term.ensures.value, known.raft.ensures.value))
+    (grind (known.fields_of-m.is, known.ranges-fields_of-m.m-term))
+    (grind (known.fields_of-m.is, known.ranges-fields_of-m.m-index))).0
+
+pub deliver-returns-clause-commit {𝓁} : deliver-returns-clause-commit-goal {𝓁}
+deliver-returns-clause-commit known =
+  (delivered known.args.n.old known.args.n.new known.args.m.now (ap (λ p. p.0) known.step.ensures.value)
+    (grind (known.term.range, known.term.ensures.value, known.raft.ensures.value))
+    (grind (known.fields_of-m.is, known.ranges-fields_of-m.m-term))
+    (grind (known.fields_of-m.is, known.ranges-fields_of-m.m-index))).1
+
+pub deliver-returns-clause-vote {𝓁} : deliver-returns-clause-vote-goal {𝓁}
+deliver-returns-clause-vote known =
+  (delivered known.args.n.old known.args.n.new known.args.m.now (ap (λ p. p.0) known.step.ensures.value)
+    (grind (known.term.range, known.term.ensures.value, known.raft.ensures.value))
+    (grind (known.fields_of-m.is, known.ranges-fields_of-m.m-term))
+    (grind (known.fields_of-m.is, known.ranges-fields_of-m.m-index))).2

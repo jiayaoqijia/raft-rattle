@@ -1,0 +1,38 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.log.crate.given use copy_between-given, extend_entries-given, numbered-given,
+    impl-RaftLog-find_conflict-given, impl-RaftLog-find_conflict_by_term-given
+from Rattle.log.specs use between, numbered as num, find_conflict as conflict, conflict_back, sadd
+from RattleGenerated.Prelude use ℕ, length, drop, take, ◌≡◌, ◌≤◌, ◌-◌, ◌+◌, ◌++◌, ◌<◌
+
+abbrev pub copy_between {𝓁} : copy_between-given {𝓁, _}
+copy_between = record {
+  loop-i = λ now. (now.out ≡ between now.es.now now.lo now.i) × (now.lo ≤ now.i) × (now.i ≤ now.hi);
+  loop-i-measure = λ now. now.hi - now.i;
+}
+
+abbrev pub extend_entries {𝓁} : extend_entries-given {𝓁, _}
+extend_entries = record {
+  loop-e = λ now. now.to.old ++ now.e-iterator ≡ now.args.to.old ++ now.es.now;
+}
+
+abbrev pub numbered {𝓁} : numbered-given {𝓁, _}
+numbered = record {
+  loop-e = λ now. num now.next now.e-iterator ≡ num now.prev now.ents.now;
+}
+
+abbrev pub impl-RaftLog-find_conflict {𝓁} : impl-RaftLog-find_conflict-given {𝓁, _}
+impl-RaftLog-find_conflict = record {
+  loop-e = λ now. conflict now.self.now now.e-iterator ≡ conflict now.self.now now.ents.now;
+}
+
+abbrev pub impl-RaftLog-find_conflict_by_term {𝓁} : impl-RaftLog-find_conflict_by_term-given {𝓁, _}
+impl-RaftLog-find_conflict_by_term = record {
+  loop-fuel = λ now. conflict_back now.self.now now.conflict_index now.term now.fuel
+                     ≡ conflict_back now.self.now now.index now.term (sadd now.index 1);
+  loop-fuel-measure = λ now. now.fuel;
+}

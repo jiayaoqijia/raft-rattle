@@ -1,0 +1,122 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- A leader commits an entry only when a majority of the voters have it, and only an entry of its own term; a
+-- follower changes entries only after the first one where its log and the leader's differ.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, max, min, not, true,
+    ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌≡◌, ◌≤◌, ⊤, ◌∷◌, ◌++◌, ◌⊎◌, inl, inr, take, drop
+from native.List use get_or, elements, lengths
+from Rattle.log.specs use Log, Entry, most, sadd, term, last_index, match_term, maybe_commit, commit_to, append,
+    maybe_append, find_conflict, numbered, keep_from, appended, unstable_truncate_and_append, store_term,
+    unstable_maybe_term, unstable_maybe_last_index, store_last_index, store_first_index, first_index, at, or_store,
+    or_stored, is_ok_eq
+from Rattle.log.types use Error
+from Rattle.tracker.specs use Progress, Tracker, majority, acked_count, best_acked, maximal_committed_index, position
+from Rattle.raft.specs use Raft, maybe_commit_raft, committed_self, voters
+from std.Path use refl, ap
+
+pub bool-split : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+bool-split true t f = t refl
+bool-split false t f = f refl
+
+pub cons-not-nil : (e : Entry) (es : List Entry) → (e ∷ es) ≡ [] → ⊥
+cons-not-nil e es h = grind
+
+-- ---- Commits by a leader
+
+pub best_acked-majority : (all xs : List (ℕ × Progress)) →
+  (best_acked all xs ≡ 0) ⊎ (majority (length all) ≤ acked_count all (best_acked all xs))
+best_acked-majority all [] = inl refl
+best_acked-majority all (x ∷ xs) = grind (best_acked-majority all xs)
+
+pub maximal_committed_index-majority : (t : Tracker) → 0 < length t.progress → 0 < maximal_committed_index t →
+  majority (length t.progress) ≤ acked_count t.progress (maximal_committed_index t)
+maximal_committed_index-majority t n p = grind (best_acked-majority t.progress t.progress)
+
+pub committed_self-log : (r : Raft) (at : Option ℕ) → (committed_self r at).raft_log ≡ r.raft_log
+committed_self-log r None = refl
+committed_self-log r (Some k) = grind
+
+pub commit_to-committed : (l : Log) (to : ℕ) → l.committed < (commit_to l to).committed → (commit_to l to).committed ≡ to
+commit_to-committed l to h = grind
+
+-- A term past the last entry is 0.
+pub match_term-within : (l : Log) (i t : ℕ) → match_term l i t ≡ true → 0 < t → i ≤ last_index l
+match_term-within l i t h p = grind
+
+-- When a leader commits, the new commit index is past the old one, its entry has the leader's term, and a majority
+-- of the voters have matched it.
+pub leader-commits : (r : Raft) → (maybe_commit_raft r).1 ≡ true → 0 < voters r → 0 < r.term →
+  (r.raft_log.committed < (maybe_commit_raft r).0.raft_log.committed)
+  × (match_term r.raft_log (maybe_commit_raft r).0.raft_log.committed r.term ≡ true)
+  × (majority (voters r) ≤ acked_count r.prs.progress (maybe_commit_raft r).0.raft_log.committed)
+leader-commits r h n pt =
+  let c : ℕ = maximal_committed_index r.prs in
+  let l : Log = (maybe_commit r.raft_log c r.term).0 in
+  let m : (maybe_commit r.raft_log c r.term).1 ≡ true = grind in
+  let lt : r.raft_log.committed < c = grind in
+  let mt : match_term r.raft_log c r.term ≡ true = grind in
+  let w : c ≤ last_index r.raft_log = match_term-within r.raft_log c r.term mt pt in
+  let lc : l.committed ≡ c = grind in
+  let e : (maybe_commit_raft r).0.raft_log ≡ l =
+    grind (committed_self-log (record r { raft_log = l }) (position r.prs r.id)) in
+  let ec : (maybe_commit_raft r).0.raft_log.committed ≡ c = grind in
+  let pc : 0 < c = omega in
+  grind (maximal_committed_index-majority r.prs n pc)
+
+-- ---- Appending leaves the entries before the first new one
+
+pub append-keeps : (l : Log) (e : Entry) (es : List Entry) (i : ℕ) → e.index ≤ most → i ≤ last_index l → i < e.index →
+  term (append l (e ∷ es)) i ≡ term l i
+append-keeps l e es i b le lt = grind (elements, lengths)
+
+pub append-keeps-list : (l : Log) (es : List Entry) (i : ℕ) → i ≤ last_index l →
+  (es ≡ []) ⊎ ((i < (at es 0).index) × ((at es 0).index ≤ most)) → term (append l es) i ≡ term l i
+append-keeps-list l [] i le h = refl
+append-keeps-list l (e ∷ es) i le (inl nil) = absurd (cons-not-nil e es nil)
+append-keeps-list l (e ∷ es) i le (inr h) = append-keeps l e es i h.1 le h.0
+
+-- The first entry that conflicts is the one at its index, past the previous one.
+pub find_conflict-index : (l : Log) (p : ℕ) (ents : List Entry) → numbered p ents ≡ true → p ≤ most →
+  0 < find_conflict l ents →
+  (p + 1 ≤ find_conflict l ents) × (find_conflict l ents ≤ most)
+  × ((at (drop (find_conflict l ents - (p + 1)) ents) 0).index ≡ find_conflict l ents)
+find_conflict-index l p [] n b z = absurd (omega)
+find_conflict-index l p (e ∷ es) n b z =
+  bool-split (match_term l e.index e.term)
+    (λ y. let ih = find_conflict-index l (p + 1) es (grind) (grind) (grind) in
+          let s : find_conflict l es - (p + 1) ≡ suc (find_conflict l es - (p + 2)) = grind (ih) in
+          grind (ih, ap (λ k. drop k (e ∷ es)) s))
+    (λ nm. grind)
+
+pub commit_to-term : (l : Log) (to i : ℕ) → term (commit_to l to) i ≡ term l i
+commit_to-term l to i = grind
+
+pub commit_to-last : (l : Log) (to : ℕ) → last_index (commit_to l to) ≡ last_index l
+commit_to-last l to = grind
+
+-- A follower changes no entry before the first one of the leader's that conflicts with its own, and none at all if
+-- none conflicts.
+pub follower-keeps : (l : Log) (idx t committed : ℕ) (ents : List Entry) (i : ℕ) → idx ≤ most → i ≤ last_index l →
+  (find_conflict l ents ≡ 0) ⊎ (i < find_conflict l ents) →
+  term (maybe_append l idx t committed ents).0 i ≡ term l i
+follower-keeps l idx t committed ents i b le h =
+  let c : ℕ = find_conflict l ents in
+  bool-split (ltb (last_index l) idx || not (numbered idx ents) || not (match_term l idx t))
+    (λ refused. grind)
+    (λ taken.
+      let n : numbered idx ents ≡ true = grind in
+      bool-split (eqb c 0)
+        (λ z. grind (commit_to-term l (min committed (sadd idx (length ents))) i))
+        (λ nz.
+          let f = find_conflict-index l idx ents n b (grind) in
+          let d : List Entry = drop (c - sadd idx 1) ents in
+          let sd : sadd idx 1 ≡ idx + 1 = grind (f) in
+          let hd : (at d 0).index ≡ c = grind (f, sd) in
+          let k : term (append l d) i ≡ term l i = append-keeps-list l d i le (inr (grind (hd, f, h), grind (hd, f))) in
+          let k2 : (l1 : Log) → l1 ≡ record (append l d) { persisted = min l.persisted (c - 1) } → term (commit_to l1 (min committed (sadd idx (length ents)))) i ≡ term l i =
+            λ l1 e. grind (commit_to-term l1 (min committed (sadd idx (length ents))) i, e, k) in
+          grind (k2 (record (append l d) { persisted = min l.persisted (c - 1) }) refl, k)))

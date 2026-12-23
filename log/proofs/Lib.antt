@@ -1,0 +1,40 @@
+-- Copyright 2026 The raft-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, take, false, true, ltb, length, ℕ,
+    ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, refl
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from native.List use get_elem?, get_elem?-eq-get_or, lengths, elements
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+from Rattle.log.specs use Entry, Log, between, conflict_back, term, is_err, ok_or_zero
+
+pub at-drop-shift : {A : Type 0} (es : List A) (lo k : ℕ) → get_elem? (drop lo es) k ≡ get_elem? es (k + lo)
+at-drop-shift es zero k = let b : k + 0 ≡ k = omega in ap (get_elem? es) (sym b)
+at-drop-shift [] (suc lo) k = refl
+at-drop-shift (e ∷ es) (suc lo) k =
+  let b : k + suc lo ≡ suc (k + lo) = omega in at-drop-shift es lo k ∙ ap (get_elem? (e ∷ es)) (sym b)
+
+pub between-next : (es : List Entry) (lo i : ℕ) (x : Entry) → lo ≤ i → get_elem? es i ≡ Some x
+  → between es lo (i + 1) ≡ between es lo i ++ [ x ]
+between-next es lo i x le found =
+  let k : (i - lo) + lo ≡ i = omega in
+  let at : get_elem? (drop lo es) (i - lo) ≡ Some x = at-drop-shift es lo (i - lo) ∙ ap (get_elem? es) k ∙ found in
+  let n : i + 1 - lo ≡ (i - lo) + 1 = omega in
+  ap (λ m. take m (drop lo es)) n ∙ take_next (drop lo es) (i - lo) at
+
+pub conflict_back-next : (l : Log) (i t f : ℕ) → 0 < f →
+  conflict_back l i t f ≡
+    cond (is_err (term l i)) (i, None)
+      (cond (ltb t (ok_or_zero (term l i))) (conflict_back l (i - 1) t (f - 1)) (i, Some (ok_or_zero (term l i))))
+conflict_back-next _ _ _ zero lt = absurd (omega only lt)
+conflict_back-next l i t (suc f) _ = let b : suc f - 1 ≡ f = omega in rw b refl
+
+pub ruleset default_tactic = (auto, with_elements, get_elem?-eq-get_or, lengths, elements, append-nil, append_assoc,
+    between-next, conflict_back-next)
